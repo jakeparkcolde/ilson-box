@@ -3,7 +3,7 @@
 
 Python 3.9+ standard library only.
 - Defaults to --dry-run (0 writes).
-- Never deletes or overwrites non-ECC user hooks (awo, collie, jarvis, orca, context-watch, etc.).
+- Never deletes or overwrites non-ECC existing user hooks.
 - Marks managed entries with '# ecc-harness:<id>' so install/uninstall/migration are strictly scoped and idempotent.
 - Validates harness scripts exist and refuses ephemeral worktree paths on --apply unless --allow-worktree is given.
 - Creates a timestamped raw backup before mutating, writes atomically, verifies after write, and rolls back on failure.
@@ -34,6 +34,7 @@ except ImportError:
 MARKER_RE = re.compile(r"#\s*ecc-harness:([a-z0-9-]+)(?:\s|$)")
 REQUIRED_HARNESS_SCRIPTS = ("context_gate.py", "instinct.py", "profiles.py", "shield.py")
 _WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_WIN_NEEDS_QUOTE_RE = re.compile(r'[\s/"\'$`&|;<>()^%!]')
 
 
 def _is_windows_path(raw: str) -> bool:
@@ -41,6 +42,20 @@ def _is_windows_path(raw: str) -> bool:
     if not isinstance(raw, str) or not raw:
         return False
     return bool(_WIN_DRIVE_PATH_RE.match(raw) or "\\" in raw)
+
+
+def _quote_windows_arg(arg: str) -> str:
+    """Normalize Windows backslashes to '/' and double-quote safely for Git Bash, cmd.exe, and shlex.split."""
+    normalized = arg.replace("\\", "/") if _is_windows_path(arg) else arg
+    if not normalized or _WIN_NEEDS_QUOTE_RE.search(normalized):
+        escaped = (
+            normalized.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("$", "\\$")
+            .replace("`", "\\`")
+        )
+        return f'"{escaped}"'
+    return normalized
 
 
 def _build_hook_command(
@@ -51,8 +66,9 @@ def _build_hook_command(
 ) -> str:
     """Construct a safely quoted hook command line with trailing '# ecc-harness:<id>' marker.
 
-    Uses POSIX shlex.quote on POSIX paths and subprocess.list2cmdline (double-quote escaping)
-    when running on Windows or when any argument is a Windows path (e.g. C:\\Users\\...\\python.exe).
+    Uses POSIX shlex.quote on POSIX paths. On Windows (or when any argument is a Windows path),
+    normalizes backslashes to forward slashes and double-quotes paths so Git Bash, cmd.exe,
+    and shield.py's shlex.split all parse space-free and spaced Windows paths without stripping separators.
     """
     args = [str(a) for a in argv]
     use_windows = (
@@ -61,7 +77,7 @@ def _build_hook_command(
         else (os.name == "nt" or any(_is_windows_path(a) for a in args))
     )
     if use_windows:
-        cmd = subprocess.list2cmdline(args)
+        cmd = " ".join(_quote_windows_arg(a) for a in args)
     else:
         cmd = " ".join(shlex.quote(a) for a in args)
     return f"{cmd} # ecc-harness:{marker_id}"

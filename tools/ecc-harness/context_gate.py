@@ -645,7 +645,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # All subcommands of context_gate.py are hooks -> always fail-safe exit 0.
     try:
         parser = build_parser()
-        args = parser.parse_args(list(argv) if argv is not None else None)
+        raw_argv = _redact.strip_ecc_marker_argv(argv)
+        args = parser.parse_args(raw_argv)
     except (SystemExit, Exception):
         # Allow --help cleanly (code 0); fail-safe exit 0 for hook invocations.
         return 0

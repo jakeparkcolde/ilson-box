@@ -2657,7 +2657,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    raw_argv = _redact.strip_ecc_marker_argv(argv)
     is_hook_cmd = len(raw_argv) > 0 and raw_argv[0] == "guard-hook"
 
     try:

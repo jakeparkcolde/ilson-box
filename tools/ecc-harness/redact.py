@@ -14,7 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from typing import Any, Callable, Dict, Iterator, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import unicodedata
 
 try:
@@ -628,6 +628,8 @@ def append_jsonl_unlocked(
     flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
     fd = os.open(str(target), flags, 0o600)
     try:
         os.write(fd, line)
@@ -686,3 +688,14 @@ def resolve_project(cwd: Optional[Union[str, Path]] = None) -> Dict[str, str]:
         "project_name": project_name,
         "root": root,
     }
+
+
+def strip_ecc_marker_argv(argv: Optional[Sequence[str]]) -> List[str]:
+    """Strip trailing '# ecc-harness:<id>' marker tokens passed literally by non-POSIX shells (e.g. cmd.exe)."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    for idx, tok in enumerate(args):
+        if tok == "#" and idx + 1 < len(args) and args[idx + 1].startswith("ecc-harness:"):
+            return args[:idx]
+        if tok.startswith("#ecc-harness:"):
+            return args[:idx]
+    return args

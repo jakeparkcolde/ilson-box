@@ -5079,13 +5079,45 @@ class TestCrossPlatformWindowsHardening(unittest.TestCase):
             self.assertEqual(kw_posix, {"start_new_session": True})
 
     def test_133_windows_hook_command_quoting_and_default_python(self) -> None:
-        win_py = r"C:\Users\My User\AppData\Local\Programs\Python\python.exe"
-        win_script = r"C:\Users\My User\AppData\Local\ilson-course\lib\ecc_harness\context_gate.py"
-        cmd_win = install_hooks._build_hook_command([win_py, win_script, "pre-compact"], "pre-compact")
-        self.assertIn(f'"{win_py}"', cmd_win)
-        self.assertIn(f'"{win_script}"', cmd_win)
-        self.assertTrue(cmd_win.endswith("# ecc-harness:pre-compact"))
-        self.assertEqual(install_hooks.extract_marker_id(cmd_win), "pre-compact")
+        import shlex
+
+        win_cases = [
+            (
+                r"C:\Users\Alice\AppData\Local\Programs\Python\Python312\python.exe",
+                r"C:\Users\Alice\AppData\Local\ilson-course\lib\ecc_harness\context_gate.py",
+            ),
+            (
+                r"C:\Users\My User\AppData\Local\Programs\Python\python.exe",
+                r"C:\Users\My User\AppData\Local\ilson-course\lib\ecc_harness\context_gate.py",
+            ),
+        ]
+        for win_py, win_script in win_cases:
+            with self.subTest(win_py=win_py):
+                expected_py = win_py.replace("\\", "/")
+                expected_script = win_script.replace("\\", "/")
+                cmd_win = install_hooks._build_hook_command([win_py, win_script, "pre-compact"], "pre-compact")
+                self.assertIn(f'"{expected_py}"', cmd_win)
+                self.assertIn(f'"{expected_script}"', cmd_win)
+                self.assertNotIn("\\", cmd_win)
+                self.assertTrue(cmd_win.endswith("# ecc-harness:pre-compact"))
+                self.assertEqual(install_hooks.extract_marker_id(cmd_win), "pre-compact")
+
+                # Verify shlex.split (as used by shield.py) parses without stripping separators
+                tokens = shlex.split(cmd_win)
+                self.assertEqual(tokens[:3], [expected_py, expected_script, "pre-compact"])
+                self.assertEqual(tokens[3:], ["#", "ecc-harness:pre-compact"])
+
+                # Verify /bin/bash (Git Bash parity) parses exact normalized paths and ignores # comment
+                bash_proc = subprocess.run(
+                    ["/bin/bash", "-c", "printf '<%s> ' " + cmd_win],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(
+                    bash_proc.stdout.strip(),
+                    f"<{expected_py}> <{expected_script}> <pre-compact>",
+                )
 
         posix_cmd = install_hooks._build_hook_command(
             ["/opt/my dir/python3", "/tmp/my harness/context_gate.py", "pre-compact"],
@@ -5096,19 +5128,102 @@ class TestCrossPlatformWindowsHardening(unittest.TestCase):
         self.assertIn("'/tmp/my harness/context_gate.py'", posix_cmd)
         self.assertEqual(install_hooks.extract_marker_id(posix_cmd), "pre-compact")
 
+        win_py_spaced = win_cases[1][0]
         with tempfile.TemporaryDirectory() as tmp:
-            specs = install_hooks.build_hook_specs(Path(tmp), python_bin=win_py, profile="standard")
+            specs = install_hooks.build_hook_specs(Path(tmp), python_bin=win_py_spaced, profile="standard")
             self.assertEqual(len(specs), 5)
             for spec in specs:
-                self.assertIn(f'"{win_py}"', spec["command"])
+                self.assertIn(f'"{win_py_spaced.replace(chr(92), "/")}"', spec["command"])
                 self.assertEqual(install_hooks.extract_marker_id(spec["command"]), spec["id"])
 
-        expected_py = os.path.realpath(sys.executable)
+        expected_default_py = os.path.realpath(sys.executable)
         with mock.patch.object(install_hooks.sys, "platform", "win32"), mock.patch.object(
             install_hooks.os, "name", "nt"
         ):
             resolved = install_hooks.resolve_default_python()
-        self.assertEqual(resolved, expected_py)
+        self.assertEqual(resolved, expected_default_py)
+
+    def test_134_hook_entrypoints_strip_literal_ecc_marker_tokens(self) -> None:
+        import contextlib
+        import io
+
+        self.assertEqual(
+            redact.strip_ecc_marker_argv(["pre-compact", "#", "ecc-harness:pre-compact"]),
+            ["pre-compact"],
+        )
+        self.assertEqual(
+            redact.strip_ecc_marker_argv(["guard-hook", "#ecc-harness:shield-pretool"]),
+            ["guard-hook"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proj = root / "proj"
+            proj.mkdir()
+            (proj / "README.md").write_text("marker test\n", encoding="utf-8")
+
+            # 1. context_gate.main executes pre-compact and writes checkpoint (not swallowed by argparse SystemExit)
+            cp_root = root / "checkpoints"
+            env_cg = {
+                "ECC_CHECKPOINT_ROOT": str(cp_root),
+                "ECC_CONTEXT_CACHE_ROOT": str(root / "cache"),
+                "ECC_CONFIG_PATH": str(root / "no-config.json"),
+                "ECC_HOOK_PROFILE": "standard",
+            }
+            payload_cg = json.dumps({"session_id": "win-cmd-sess", "cwd": str(proj), "trigger": "manual"})
+            with mock.patch.dict(os.environ, env_cg, clear=False), mock.patch.object(
+                sys, "stdin", io.StringIO(payload_cg)
+            ):
+                rc_cg = context_gate.main(["pre-compact", "#", "ecc-harness:pre-compact"])
+            self.assertEqual(rc_cg, 0)
+            self.assertTrue(list(cp_root.glob("*/latest.json")), "pre-compact did not write checkpoint")
+
+            # 2. instinct.main executes context-inject and emits JSON payload
+            inst_root = root / "instincts"
+            env_inst = {
+                "ECC_INSTINCT_ROOT": str(inst_root),
+                "ECC_CONFIG_PATH": str(root / "no-config.json"),
+                "ECC_HOOK_PROFILE": "standard",
+            }
+            with mock.patch.dict(os.environ, env_inst, clear=False):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_rec = instinct.main(
+                        [
+                            "record",
+                            "--cwd",
+                            str(proj),
+                            "--trigger",
+                            "before windows run",
+                            "--action",
+                            "use normalized paths",
+                            "--confidence",
+                            "0.85",
+                        ]
+                    )
+                self.assertEqual(rc_rec, 0)
+                buf_inst = io.StringIO()
+                with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"cwd": str(proj)}))), contextlib.redirect_stdout(buf_inst):
+                    rc_inj = instinct.main(["context-inject", "#", "ecc-harness:instinct-inject"])
+            self.assertEqual(rc_inj, 0)
+            inj_out = json.loads(buf_inst.getvalue())
+            self.assertEqual(inj_out["hookSpecificOutput"]["hookEventName"], "SessionStart")
+            self.assertIn("use normalized paths", inj_out["hookSpecificOutput"]["additionalContext"])
+
+            # 3. shield.main executes guard-hook and emits deny decision JSON
+            env_sh = {
+                "ECC_HOOK_PROFILE": "strict",
+                "ECC_SHIELD_GUARD_MODE": "block",
+                "ECC_CONFIG_PATH": str(root / "no-config.json"),
+            }
+            payload_sh = json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}})
+            buf_sh = io.StringIO()
+            with mock.patch.dict(os.environ, env_sh, clear=False), mock.patch.object(
+                sys, "stdin", io.StringIO(payload_sh)
+            ), contextlib.redirect_stdout(buf_sh):
+                rc_sh = shield.main(["guard-hook", "#", "ecc-harness:shield-pretool"])
+            self.assertEqual(rc_sh, 0)
+            sh_out = json.loads(buf_sh.getvalue())
+            self.assertEqual(sh_out["hookSpecificOutput"]["permissionDecision"], "deny")
 
 
 if __name__ == "__main__":

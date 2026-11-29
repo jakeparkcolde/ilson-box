@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "suite_id": "skill-quality-template",
-  "description": "Copy-ready template for Studio and ~/ilson-box skill & prompt quality regression/capability evals (mixed regression + capability, artifact_file, stdout_json, regex, command_grader).",
+  "description": "Copy-ready template for ~/ilson-box skill & prompt quality regression/capability evals (mixed regression + capability, artifact_file, stdout_json, regex, command_grader).",
   "default_trials": 3,
   "default_timeout_sec": 15.0,
   "thresholds": {
