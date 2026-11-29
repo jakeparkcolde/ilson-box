@@ -1416,6 +1416,10 @@ usage() {
   llm [claude|codex] [모델명]                  기본 대화·리서치 LLM 확인/변경
   research                                      설치된 최신 리서치 실행
   motion [--check|제작 요청]                    모션그래픽 제작·준비 상태 확인
+  shield <scan|baseline-diff|guard-hook>        에이전트 설정·스킬 읽기 전용 보안 감사 (AgentShield)
+  instinct <record|status|promote|evolve>       프로젝트 격리 자동 학습 관리 (Instinct v2.1)
+  eval <validate|run|compare>                   스킬·하네스 pass@k/pass^k 자동 평가
+  hooks [--status|--dry-run|--apply|--uninstall]  ECC 공용 Claude 훅 상태 확인·설치·제거 (기본 --status)
 EOF
 }
 
@@ -1447,9 +1451,13 @@ if [ "$cmd" = doctor ]; then
 fi
 # Help is always read-only, regardless of position or command implementation.
 case "$cmd" in help|--help|-h) usage; exit 0 ;; esac
-for argument in "$@"; do
-    case "$argument" in --help|-h) usage; exit 0 ;; esac
-done
+case "$cmd" in
+    shield|instinct|eval|hooks) ;;
+    *)
+        for argument in "$@"; do
+            case "$argument" in --help|-h) usage; exit 0 ;; esac
+        done ;;
+esac
 if [ "$cmd" = license ]; then
     license_action="${1:-status}"; [ "$#" -eq 0 ] || shift
     exec python3 "$TEMPLATE/lib/license.py" --home "$ILSON_HOME" "$license_action" "$@"
@@ -1469,6 +1477,7 @@ fi
 case "$cmd:${1:-}" in
     setup:*|init:*|doctor:*|guide:*|quickstart:*|help:*|--help:*|-h:*|:*) ;;
     open:*|admin:start|admin:stop|admin:status|admin:|pause:*|telegram:status|telegram:approval-status|telegram:approval-stop|telegram:approval-disconnect|cloud:status) ;;
+    shield:*|instinct:*|eval:*|hooks:*) ;;
     update:--rollback|usage:|usage:stop) ;;
     *:--help|*:-h) ;;
     *) python3 "$TEMPLATE/lib/license.py" --home "$ILSON_HOME" check || exit 1 ;;
@@ -1558,6 +1567,21 @@ if [ "$cmd" = cloud ]; then
     [ -f "$cloud_lib" ] || cloud_lib="$TEMPLATE/lib/cloud_bridge.py"
     [ -f "$cloud_lib" ] || die "클라우드 브리지가 없습니다. ilson update 후 다시 시도하세요."
     exec python3 "$cloud_lib" --home "$ILSON_HOME" "$@"
+fi
+if [ "$cmd" = shield ] || [ "$cmd" = instinct ] || [ "$cmd" = eval ] || [ "$cmd" = hooks ]; then
+    ecc_dir="$SELF_DIR/tools/ecc-harness"
+    case "$cmd" in
+        shield)   ecc_script="$ecc_dir/shield.py" ;;
+        instinct) ecc_script="$ecc_dir/instinct.py" ;;
+        eval)     ecc_script="$ecc_dir/eval_harness.py" ;;
+        hooks)
+            ecc_script="$ecc_dir/install_hooks.py"
+            if [ "$#" -eq 0 ]; then set -- --status; fi
+            ;;
+    esac
+    [ -f "$ecc_script" ] || die "ECC 하네스 도구($cmd)가 없습니다. ilson update 후 다시 시도하세요."
+    has python3 || die "Python이 없습니다 — ilson setup 을 실행하세요."
+    ILSON_HOME="$ILSON_HOME" exec python3 "$ecc_script" "$@"
 fi
 while [ $# -gt 0 ]; do
     case "$1" in

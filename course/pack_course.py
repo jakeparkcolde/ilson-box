@@ -28,6 +28,12 @@ def build_files():
         files[name] = (root / 'template/lib' / name).read_text(encoding='utf-8')
     for name in ('web/course.html', 'web/course.js', 'web/course.css', 'web/current/base.css', 'web/current/shell.css', 'web/usage-history.js', 'web/usage-history.css'):
         files[name] = (root / 'template' / name).read_text(encoding='utf-8')
+    for name in (
+        '__init__.py', 'redact.py', 'profiles.py', 'shield.py', 'instinct.py',
+        'context_gate.py', 'install_hooks.py', 'eval_harness.py',
+        'evals/ecc_harness_smoke.eval.json', 'evals/skill_quality_template.eval.json',
+    ):
+        files['ecc_harness/' + name] = (root / 'tools/ecc-harness' / name).read_text(encoding='utf-8')
     return files
 
 

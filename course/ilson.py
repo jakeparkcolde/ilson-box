@@ -8,6 +8,12 @@ import webbrowser
 
 DEFAULT_WORKSPACE_URL = 'https://ilson.work/'
 CLOUD_ACTIONS = ('pair', 'sync', 'sync-wiki', 'schedule-wiki', 'worker', 'status', 'submit-draft', 'heartbeat', 'publish')
+ECC_COMMANDS = {
+    'shield': 'shield.py',
+    'instinct': 'instinct.py',
+    'eval': 'eval_harness.py',
+    'hooks': 'install_hooks.py',
+}
 _UNSAFE_URL_CHARS = set('"\'`\\<>|{}^')
 
 
@@ -47,6 +53,18 @@ def _resolve_helper(name):
         if candidate.is_file():
             return candidate
     return base / name
+
+
+def _resolve_ecc_script(name):
+    base = Path(__file__).resolve().parent
+    for candidate in (
+        base / 'ecc_harness' / name,
+        base / 'lib' / 'ecc_harness' / name,
+        base.parent / 'tools/ecc-harness' / name,
+    ):
+        if candidate.is_file():
+            return candidate
+    return base / 'ecc_harness' / name
 
 
 def _open_cloud_workspace(home):
@@ -168,8 +186,17 @@ def _main(argv):
         vault = os.environ.get('ILSON_COURSE_VAULT', str(Path.home() / 'Documents/일손강의-1기'))
         return subprocess.call([sys.executable, '-X', 'utf8', str(lib / 'curator.py'),
                                 '--home', str(home), '--edition', edition, '--vault', vault] + argv[1:])
+    if argv and argv[0] in ECC_COMMANDS:
+        script = _resolve_ecc_script(ECC_COMMANDS[argv[0]])
+        if not script.is_file():
+            print(f'오류: ECC 하네스 도구({argv[0]})를 찾을 수 없습니다. ilson update 후 다시 시도하세요.', file=sys.stderr)
+            return 1
+        extra = argv[1:]
+        if argv[0] == 'hooks' and not extra:
+            extra = ['--status']
+        return subprocess.call([sys.executable, '-X', 'utf8', str(script)] + extra)
     if not argv or argv[0] not in ('learn', 'license', 'skill', 'report'):
-        print('사용법: ilson open [--local] | ilson cloud pair|sync|status | ilson admin status|stop | ilson doctor --install [--share] | ilson doctor --fix-permissions | ilson --version | ilson usage | ilson curator|diary [--on|--off|--status|--addendum] | ilson update [--rollback] | ilson report weekly | ilson learn ... | ilson skill share|list|get|withdraw | ilson license activate|status')
+        print('사용법: ilson open [--local] | ilson cloud pair|sync|status | ilson admin status|stop | ilson doctor --install [--share] | ilson doctor --fix-permissions | ilson --version | ilson usage | ilson curator|diary [--on|--off|--status|--addendum] | ilson update [--rollback] | ilson report weekly | ilson learn ... | ilson skill share|list|get|withdraw | ilson license activate|status | ilson shield|instinct|eval|hooks ...')
         return 0 if not argv or argv[0] in ('-h', '--help') else 2
     lib = Path(__file__).resolve().parent
     home = Path(os.environ.get('ILSON_COURSE_STATE', Path.home() / '.ilson-course'))

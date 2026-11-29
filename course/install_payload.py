@@ -163,9 +163,28 @@ KNOWN_HELPER_SHA256.setdefault('cloud_bridge.py', set())
 for _social in ('social/__init__.py', 'social/http.py', 'social/meta_publish.py'):
     KNOWN_HELPER_SHA256.setdefault(_social, set())
 
+# Exact origin/main (a7256a1) bytes before ECC 1-4 Harness port.
+KNOWN_HELPER_SHA256.setdefault('ilson.py', set()).add('b9efbdad9f1f4f4e8c2fe30ad7e9fd8d6991541da128f29d5d93de43a9611c83')
+KNOWN_HELPER_SHA256.setdefault('install_payload.py', set()).add('9451038728f32c2402f55b2d5b17044f655d854cf972917f39e929bd605e4a71')
+KNOWN_HELPER_SHA256.setdefault('cloud_bridge.py', set()).add('e7a227dfa092b4e719566efb1652662f5cd37c5480fcbe0361f61fdaf7b1b74b')
+ECC_HARNESS_FILES = {
+    'ecc_harness/__init__.py',
+    'ecc_harness/redact.py',
+    'ecc_harness/profiles.py',
+    'ecc_harness/shield.py',
+    'ecc_harness/instinct.py',
+    'ecc_harness/context_gate.py',
+    'ecc_harness/install_hooks.py',
+    'ecc_harness/eval_harness.py',
+    'ecc_harness/evals/ecc_harness_smoke.eval.json',
+    'ecc_harness/evals/skill_quality_template.eval.json',
+}
+for _ecc in ECC_HARNESS_FILES:
+    KNOWN_HELPER_SHA256.setdefault(_ecc, set())
+
 ADMIN_FILES = {'web-admin-server.py', 'web-admin.py', 'runtime_gate.py', 'ilson_platform.py', 'replies_draft.py', 'access_policy.py', 'course_admin.py', 'approval_actions.py', 'approval_store.py', 'approval_dispatch.py', 'cloud_bridge.py', 'social/__init__.py', 'social/http.py', 'social/meta_publish.py'}
 WEB_FILES = {'web/course.js', 'web/usage-history.css', 'web/current/base.css', 'web/current/shell.css', 'web/usage-history.js', 'web/course.html', 'web/course.css'}
-ALLOWED_FILES = set(KNOWN_HELPER_SHA256) | ADMIN_FILES | WEB_FILES | {'course_update.py'}
+ALLOWED_FILES = set(KNOWN_HELPER_SHA256) | ADMIN_FILES | WEB_FILES | ECC_HARNESS_FILES | {'course_update.py'}
 
 
 def digest(data):

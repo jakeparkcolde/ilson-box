@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "suite_id": "skill-quality-template",
+  "description": "Copy-ready template for Studio and ~/ilson-box skill & prompt quality regression/capability evals (mixed regression + capability, artifact_file, stdout_json, regex, command_grader).",
+  "default_trials": 3,
+  "default_timeout_sec": 15.0,
+  "thresholds": {
+    "min_pass_at_k": 1.0,
+    "min_pass_pow_k": 1.0,
+    "min_regression_pass_pow_k": 1.0
+  },
+  "cases": [
+    {
+      "id": "skill-frontmatter-regression",
+      "kind": "regression",
+      "description": "Regression check: verify sample SKILL.md contains required YAML frontmatter (name, description) and emits structured verification artifact.",
+      "runner": {
+        "type": "argv",
+        "argv": [
+          "{python}",
+          "-c",
+          "import json, pathlib, re, sys; wd = pathlib.Path(sys.argv[1]); text = (wd / 'sample-skill' / 'SKILL.md').read_text(encoding='utf-8'); m = re.match(r'^---\\n(.*?)\\n---\\n', text, flags=re.DOTALL); fm = m.group(1) if m else ''; has_name = bool(re.search(r'(?m)^name:\\s*\\S+', fm)); has_desc = bool(re.search(r'(?m)^description:\\s*\\S+', fm)); report = {'skill': 'sample-skill', 'has_frontmatter': bool(m), 'has_name': has_name, 'has_description': has_desc, 'line_count': len(text.splitlines())}; (wd / 'frontmatter_report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\\n', encoding='utf-8'); print(json.dumps(report, ensure_ascii=False))",
+          "{workdir}"
+        ],
+        "setup_files": {
+          "sample-skill/SKILL.md": "---\nname: sample-release-check\ndescription: Verify release checklist before deployment.\n---\n\n# Sample Release Check\n\n1. Run dry-run validation.\n2. Confirm checksums before deployment.\n"
+        }
+      },
+      "graders": [
+        {
+          "type": "exit_code",
+          "expected": 0
+        },
+        {
+          "type": "stdout_json",
+          "checks": [
+            {
+              "path": "has_frontmatter",
+              "equals": true
+            },
+            {
+              "path": "has_name",
+              "equals": true
+            },
+            {
+              "path": "has_description",
+              "equals": true
+            },
+            {
+              "path": "line_count",
+              "type": "int",
+              "gte": 5
+            }
+          ]
+        },
+        {
+          "type": "artifact_file",
+          "path": "frontmatter_report.json",
+          "exists": true,
+          "contains": [
+            "sample-skill",
+            "has_frontmatter"
+          ],
+          "not_contains": [
+            "TODO_BROKEN"
+          ],
+          "json_checks": [
+            {
+              "path": "skill",
+              "equals": "sample-skill"
+            },
+            {
+              "path": "has_description",
+              "equals": true
+            }
+          ]
+        },
+        {
+          "type": "latency_ms",
+          "max_ms": 2000
+        }
+      ]
+    },
+    {
+      "id": "prompt-checklist-capability",
+      "kind": "capability",
+      "description": "Capability check: verify structured prompt output covers required rubric sections using dot-path JSON and regex graders.",
+      "runner": {
+        "type": "argv",
+        "argv": [
+          "{python}",
+          "-c",
+          "import json; out = {'schema': 'rubric-v1', 'sections': [{'title': 'Scope', 'ok': True}, {'title': 'Verification', 'ok': True}], 'tags': ['safe', 'deterministic'], 'score': 95.5}; print(json.dumps(out, ensure_ascii=False))"
+        ]
+      },
+      "graders": [
+        {
+          "type": "exit_code",
+          "expected": 0
+        },
+        {
+          "type": "stdout_json",
+          "checks": [
+            {
+              "path": "schema",
+              "equals": "rubric-v1"
+            },
+            {
+              "path": "sections",
+              "type": "list",
+              "len_gte": 2,
+              "len_lte": 10
+            },
+            {
+              "path": "sections.0.title",
+              "equals": "Scope"
+            },
+            {
+              "path": "sections.1.ok",
+              "equals": true
+            },
+            {
+              "path": "tags",
+              "contains": "deterministic"
+            },
+            {
+              "path": "score",
+              "type": "float",
+              "gte": 90.0,
+              "lte": 100.0
+            }
+          ]
+        },
+        {
+          "type": "stdout_regex",
+          "pattern": "\"schema\":\\s*\"rubric-v\\d+\""
+        },
+        {
+          "type": "stdout_not_regex",
+          "pattern": "FIXME|PLACEHOLDER",
+          "ignore_case": true
+        }
+      ]
+    },
+    {
+      "id": "rubric-command-grader-capability",
+      "kind": "capability",
+      "description": "Capability check: demonstrate deterministic command_grader reading trial summary JSON via stdin and returning a structured JSON verdict.",
+      "runner": {
+        "type": "argv",
+        "argv": [
+          "{python}",
+          "-c",
+          "print('# Checklist\\n- Goal: verified\\n- Safety: isolated\\n- Evidence: attached')"
+        ]
+      },
+      "graders": [
+        {
+          "type": "exit_code",
+          "expected": 0
+        },
+        {
+          "type": "command_grader",
+          "timeout_sec": 10.0,
+          "argv": [
+            "{python}",
+            "-c",
+            "import json, sys; trial = json.load(sys.stdin); required = ['Goal:', 'Safety:', 'Evidence:']; missing = [r for r in required if r not in trial.get('stdout', '')]; ok = (trial.get('exit_code') == 0) and (not missing); reason = f'Rubric satisfied (3/3 items, case={trial.get(\"case_id\")})' if ok else f'Missing rubric items: {missing}'; print(json.dumps({'passed': ok, 'reason': reason}, ensure_ascii=False))"
+          ]
+        }
+      ]
+    }
+  ]
+}

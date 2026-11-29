@@ -130,7 +130,9 @@ def allowed(area,name):
     if any(x in ('state','vault','logs','.env','pairing.json','settings.json','settings.local.json','job-settings.json','jobs.conf') or x.startswith('.env') for x in p.parts):return False
     if area=='cli':
         if name.startswith('template/web/') and p.suffix in ('.html','.css','.js','.svg','.woff2','.txt','.json'):return True
-        if name in ('template/open.command','template/lib/job-rules.md'):return True
+        if name in ('template/open.command','template/lib/job-rules.md','tools/ecc-harness/README.md'):return True
+        if len(p.parts)==3 and p.parts[:2]==('tools','ecc-harness') and p.suffix=='.py' and not p.name.startswith('test_'):return True
+        if len(p.parts)==4 and p.parts[:3]==('tools','ecc-harness','evals') and p.suffix=='.json':return True
         return name in ('ilson','tools/update.py') or name.startswith('template/lib/') and p.suffix in ('.sh','.py','.js') or name=='template/CLAUDE.md' or name.startswith(('template/claude/commands/','template/claude/skills/')) and p.suffix=='.md'
     if area=='box':
         if name.startswith('web/') and p.suffix in ('.html','.css','.js','.svg','.woff2','.txt','.json'):return True
