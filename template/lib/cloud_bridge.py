@@ -3492,11 +3492,16 @@ def _vault_signature(vault_dir: Path | None) -> str:
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest() if parts else ""
 
 
+def _wiki_sync_fp_path(home: Path) -> Path:
+    return home / "state" / "wiki-sync-fp.json"
+
+
 def sync_wiki_to_cloud(
     home: Path | str,
     *,
     vault: Path | str | None = None,
     dry_run: bool = False,
+    if_changed: bool = False,
     http_send: HttpSend | None = None,
     cfg: dict[str, Any] | None = None,
     jwt: str | None = None,
@@ -3519,6 +3524,26 @@ def sync_wiki_to_cloud(
             "docs": [],
             "message": "로컬 볼트 폴더를 찾지 못했습니다.",
         }
+
+    sig = _vault_signature(vault_dir)
+    fp_path = _wiki_sync_fp_path(home_path)
+    if if_changed and not dry_run and sig:
+        prev = _read_private_json(fp_path, default={})
+        if (
+            isinstance(prev, dict)
+            and prev.get("vault") == str(vault_dir)
+            and prev.get("signature") == sig
+        ):
+            return {
+                "ok": True,
+                "dry_run": False,
+                "skipped_unchanged": True,
+                "vault": str(vault_dir),
+                "synced": 0,
+                "skipped": 0,
+                "spaces": [],
+                "docs": [],
+            }
 
     docs = _collect_vault_wiki_docs(vault_dir)
     needed_slugs = sorted({d["space_slug"] for d in docs})
@@ -3635,6 +3660,12 @@ def sync_wiki_to_cloud(
         if st_up >= 400:
             raise CloudBridgeError(f"위키 문서 동기화 실패 (HTTP {st_up}).")
 
+    if sig:
+        try:
+            _write_private_json(fp_path, {"vault": str(vault_dir), "signature": sig})
+        except OSError:
+            pass
+
     return {
         "ok": True,
         "dry_run": False,
@@ -3723,6 +3754,7 @@ def sync_once(
 WIKI_SCHEDULE_LABEL = "com.ilson.cloud-wiki-sync"
 WIKI_SCHEDULE_WIN_TASK = "IlsonCloudWikiSync"
 DEFAULT_WIKI_SCHEDULE_TIME = "22:00"
+DEFAULT_WIKI_SCHEDULE_MINUTES = 60
 
 
 def _wiki_schedule_state_path(home: Path) -> Path:
@@ -3737,6 +3769,28 @@ def _parse_hhmm(raw: str) -> tuple[int, int]:
             f"실행 시각 형식이 올바르지 않습니다: '{raw}' (예: 22:00, 09:00)"
         )
     return int(m.group(1)), int(m.group(2))
+
+
+def _parse_interval_minutes(raw: int | str) -> int:
+    try:
+        mins = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise CloudBridgeError(f"주기(분) 형식이 올바르지 않습니다: '{raw}' (5~1440분)") from exc
+    if mins < 5 or mins > 1440:
+        raise CloudBridgeError(f"정기 동기화 주기는 5분~1440분 사이여야 합니다 (입력: {mins}분).")
+    return mins
+
+
+def _format_schedule_label(meta: dict[str, Any] | None) -> str:
+    if not isinstance(meta, dict):
+        return f"매 {DEFAULT_WIKI_SCHEDULE_MINUTES}분마다"
+    if meta.get("mode") == "daily" or (meta.get("time") and not meta.get("interval_minutes")):
+        return f"매일 {meta.get('time') or DEFAULT_WIKI_SCHEDULE_TIME}"
+    mins = int(meta.get("interval_minutes") or DEFAULT_WIKI_SCHEDULE_MINUTES)
+    if mins % 60 == 0:
+        hrs = mins // 60
+        return f"매 {hrs}시간마다"
+    return f"매 {mins}분마다"
 
 
 def _default_wiki_vault_target(home: Path, explicit_vault: Path | str | None = None) -> Path:
@@ -3767,15 +3821,25 @@ def _build_windows_task_ps(
     task_name: str,
     exe: str,
     arguments: str,
-    hhmm: str,
+    hhmm: str | None = None,
+    interval_minutes: int | None = None,
 ) -> str:
     def _ps_quote(s: str) -> str:
         return "'" + s.replace("'", "''") + "'"
 
+    if hhmm:
+        trigger = f"$t = New-ScheduledTaskTrigger -Daily -At {_ps_quote(hhmm)}; "
+    else:
+        mins = int(interval_minutes or DEFAULT_WIKI_SCHEDULE_MINUTES)
+        trigger = (
+            "$t = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) "
+            f"-RepetitionInterval (New-TimeSpan -Minutes {mins}); "
+        )
+
     return (
         "$ErrorActionPreference = 'Stop'; "
         f"$a = New-ScheduledTaskAction -Execute {_ps_quote(exe)} -Argument {_ps_quote(arguments)}; "
-        f"$t = New-ScheduledTaskTrigger -Daily -At {_ps_quote(hhmm)}; "
+        f"{trigger}"
         "$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; "
         f"Register-ScheduledTask -TaskName {_ps_quote(task_name)} -Action $a -Trigger $t -Settings $s -Force | Out-Null"
     )
@@ -3785,7 +3849,8 @@ def schedule_wiki_sync(
     home: Path | str,
     *,
     action: str = "status",
-    time_str: str = DEFAULT_WIKI_SCHEDULE_TIME,
+    time_str: str | None = None,
+    interval_minutes: int | None = None,
     vault: Path | str | None = None,
     platform_name: str | None = None,
     launch_agents_dir: Path | str | None = None,
@@ -3794,7 +3859,7 @@ def schedule_wiki_sync(
     command_runner: Callable[[list[str]], tuple[int, str, str]] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Install, remove, or inspect daily OS-scheduled local wiki sync (macOS launchd / Windows Task Scheduler)."""
+    """Install, remove, or inspect periodic OS-scheduled local wiki sync (default: every 60 min with change detection)."""
     import base64
 
     home_path = Path(home).expanduser()
@@ -3813,6 +3878,23 @@ def schedule_wiki_sync(
     if not isinstance(saved, dict):
         saved = {}
 
+    use_daily = bool(time_str)
+    if act == "on":
+        if use_daily:
+            hour, minute = _parse_hhmm(str(time_str))
+            hhmm: str | None = f"{hour:02d}:{minute:02d}"
+            mins_val: int | None = None
+        else:
+            mins_val = _parse_interval_minutes(
+                DEFAULT_WIKI_SCHEDULE_MINUTES if interval_minutes is None else interval_minutes
+            )
+            hour, minute = 0, 0
+            hhmm = None
+    else:
+        hour, minute = 0, 0
+        hhmm = None
+        mins_val = None
+
     if plat == "darwin":
         agents_dir = (
             Path(launch_agents_dir).expanduser()
@@ -3830,7 +3912,10 @@ def schedule_wiki_sync(
                 "action": "status",
                 "enabled": enabled,
                 "platform": "darwin",
-                "time": str(saved.get("time") or DEFAULT_WIKI_SCHEDULE_TIME) if enabled else None,
+                "mode": saved.get("mode") if enabled else None,
+                "time": saved.get("time") if enabled else None,
+                "interval_minutes": saved.get("interval_minutes") if enabled else None,
+                "schedule_label": _format_schedule_label(saved) if enabled else None,
                 "vault": str(saved.get("vault") or "") if enabled else None,
                 "target": str(plist_path),
             }
@@ -3857,8 +3942,6 @@ def schedule_wiki_sync(
 
         if _is_sandbox(home_path):
             raise CloudBridgeError("샌드박스 환경에서는 정기 위키 동기화를 등록할 수 없습니다.")
-        hour, minute = _parse_hhmm(time_str)
-        hhmm = f"{hour:02d}:{minute:02d}"
         vault_target = _default_wiki_vault_target(home_path, explicit_vault=vault)
         exe = str(python_exe or sys.executable)
         script = str(Path(script_path).resolve() if script_path else Path(__file__).resolve())
@@ -3867,7 +3950,7 @@ def schedule_wiki_sync(
         agents_dir.mkdir(parents=True, exist_ok=True)
         log_file = str(log_dir / "cloud-wiki-sync.log")
 
-        plist_obj = {
+        plist_obj: dict[str, Any] = {
             "Label": WIKI_SCHEDULE_LABEL,
             "ProgramArguments": [
                 exe,
@@ -3877,16 +3960,20 @@ def schedule_wiki_sync(
                 "--home",
                 str(home_path),
                 "sync-wiki",
+                "--if-changed",
                 "--vault",
                 str(vault_target),
             ],
-            "StartCalendarInterval": {"Hour": hour, "Minute": minute},
             "RunAtLoad": False,
             "LowPriorityIO": True,
             "Nice": 15,
             "StandardOutPath": log_file,
             "StandardErrorPath": log_file,
         }
+        if use_daily:
+            plist_obj["StartCalendarInterval"] = {"Hour": hour, "Minute": minute}
+        else:
+            plist_obj["StartInterval"] = int(mins_val or DEFAULT_WIKI_SCHEDULE_MINUTES) * 60
         plist_bytes = plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML, sort_keys=True)
         plist_path.write_bytes(plist_bytes)
 
@@ -3899,27 +3986,33 @@ def schedule_wiki_sync(
                     f"macOS launchd 예약 등록에 실패했습니다: {(err or err2).strip()[:160]}"
                 )
 
-        meta = {
+        meta: dict[str, Any] = {
             "enabled": True,
             "platform": "darwin",
+            "mode": "daily" if use_daily else "interval",
             "time": hhmm,
+            "interval_minutes": mins_val,
             "vault": str(vault_target),
             "target": str(plist_path),
             "updated_at": _iso_utc(_coerce_utc(now)),
         }
+        meta["schedule_label"] = _format_schedule_label(meta)
         _write_private_json(state_path, meta)
         return {"ok": True, "action": "on", **meta}
 
     if plat == "windows":
         if act == "status":
             rc, _out, _err = runner(["schtasks", "/Query", "/TN", WIKI_SCHEDULE_WIN_TASK])
-            enabled = (rc == 0) or bool(saved.get("enabled") and rc == 0)
+            enabled = rc == 0
             return {
                 "ok": True,
                 "action": "status",
                 "enabled": enabled,
                 "platform": "windows",
-                "time": str(saved.get("time") or DEFAULT_WIKI_SCHEDULE_TIME) if enabled else None,
+                "mode": saved.get("mode") if enabled else None,
+                "time": saved.get("time") if enabled else None,
+                "interval_minutes": saved.get("interval_minutes") if enabled else None,
+                "schedule_label": _format_schedule_label(saved) if enabled else None,
                 "vault": str(saved.get("vault") or "") if enabled else None,
                 "target": WIKI_SCHEDULE_WIN_TASK,
             }
@@ -3941,8 +4034,6 @@ def schedule_wiki_sync(
 
         if _is_sandbox(home_path):
             raise CloudBridgeError("샌드박스 환경에서는 정기 위키 동기화를 등록할 수 없습니다.")
-        hour, minute = _parse_hhmm(time_str)
-        hhmm = f"{hour:02d}:{minute:02d}"
         vault_target = _default_wiki_vault_target(home_path, explicit_vault=vault)
         exe = str(python_exe or sys.executable)
         if not python_exe:
@@ -3950,12 +4041,13 @@ def schedule_wiki_sync(
             if pyw.is_file():
                 exe = str(pyw)
         script = str(Path(script_path).resolve() if script_path else Path(__file__).resolve())
-        arg_str = f'-X utf8 "{script}" --home "{home_path}" sync-wiki --vault "{vault_target}"'
+        arg_str = f'-X utf8 "{script}" --home "{home_path}" sync-wiki --if-changed --vault "{vault_target}"'
         ps_code = _build_windows_task_ps(
             task_name=WIKI_SCHEDULE_WIN_TASK,
             exe=exe,
             arguments=arg_str,
             hhmm=hhmm,
+            interval_minutes=mins_val,
         )
         encoded = base64.b64encode(ps_code.encode("utf-16-le")).decode("ascii")
         rc, _out, err = runner(
@@ -3971,21 +4063,35 @@ def schedule_wiki_sync(
         )
         if rc != 0:
             tr_cmd = f'"{exe}" {arg_str}'
-            rc2, _out2, err2 = runner(
-                [
+            if use_daily:
+                fb_cmd = [
                     "schtasks",
                     "/Create",
                     "/F",
                     "/SC",
                     "DAILY",
                     "/ST",
-                    hhmm,
+                    str(hhmm),
                     "/TN",
                     WIKI_SCHEDULE_WIN_TASK,
                     "/TR",
                     tr_cmd,
                 ]
-            )
+            else:
+                fb_cmd = [
+                    "schtasks",
+                    "/Create",
+                    "/F",
+                    "/SC",
+                    "MINUTE",
+                    "/MO",
+                    str(mins_val or DEFAULT_WIKI_SCHEDULE_MINUTES),
+                    "/TN",
+                    WIKI_SCHEDULE_WIN_TASK,
+                    "/TR",
+                    tr_cmd,
+                ]
+            rc2, _out2, err2 = runner(fb_cmd)
             if rc2 != 0:
                 raise CloudBridgeError(
                     f"Windows 작업 스케줄러 등록에 실패했습니다: {(err or err2).strip()[:160]}"
@@ -3994,11 +4100,14 @@ def schedule_wiki_sync(
         meta = {
             "enabled": True,
             "platform": "windows",
+            "mode": "daily" if use_daily else "interval",
             "time": hhmm,
+            "interval_minutes": mins_val,
             "vault": str(vault_target),
             "target": WIKI_SCHEDULE_WIN_TASK,
             "updated_at": _iso_utc(_coerce_utc(now)),
         }
+        meta["schedule_label"] = _format_schedule_label(meta)
         _write_private_json(state_path, meta)
         return {"ok": True, "action": "on", **meta}
 
@@ -4019,7 +4128,10 @@ def get_status(home: Path | str, *, now: datetime | None = None) -> dict[str, An
     if isinstance(sched_meta, dict) and sched_meta.get("enabled"):
         wiki_schedule = {
             "enabled": True,
-            "time": sched_meta.get("time") or DEFAULT_WIKI_SCHEDULE_TIME,
+            "mode": sched_meta.get("mode") or ("daily" if sched_meta.get("time") else "interval"),
+            "time": sched_meta.get("time"),
+            "interval_minutes": sched_meta.get("interval_minutes"),
+            "schedule_label": _format_schedule_label(sched_meta),
             "vault": sched_meta.get("vault") or "",
         }
     return {
@@ -4061,14 +4173,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pair.add_argument("--anon-key", default=None, help="Supabase anon 키 재정의")
     p_pair.add_argument("--vault", default=None, help="로컬 볼트 경로 지정")
     p_pair.add_argument(
+        "--every",
+        type=int,
+        default=DEFAULT_WIKI_SCHEDULE_MINUTES,
+        help="정기 위키 동기화 주기(분, 기본 60=1시간마다)",
+    )
+    p_pair.add_argument(
         "--schedule-time",
-        default=DEFAULT_WIKI_SCHEDULE_TIME,
-        help="매일 자동 위키 동기화 시각 (HH:MM, 기본 22:00)",
+        default=None,
+        help="하루 1회 고정 시각 지정 (HH:MM, 미지정 시 --every 주기 사용)",
     )
     p_pair.add_argument(
         "--no-schedule",
         action="store_true",
-        help="페어링 시 매일 자동 위키 동기화 예약 등록 건너뛰기",
+        help="페어링 시 정기 위키 동기화 예약 등록 건너뛰기",
     )
 
     p_sync = sub.add_parser("sync", parents=[common], help="인계 수신 + 하트비트 + 승인 발행 + 로컬 위키 동기화 1회 실행")
@@ -4084,11 +4202,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wiki = sub.add_parser("sync-wiki", parents=[common], help="로컬 볼트(온보딩·회사·위키·보고서) 문서를 ilson.work LLM 위키로 동기화")
     p_wiki.add_argument("--vault", default=None, help="로컬 볼트 경로 지정")
     p_wiki.add_argument("--dry-run", action="store_true", help="실제 업로드 없이 동기화 대상 문서만 확인")
+    p_wiki.add_argument(
+        "--if-changed",
+        action="store_true",
+        help="직전 동기화 이후 변경된 .md 파일이 없으면 네트워크 호출 없이 즉시 종료",
+    )
 
     p_sched = sub.add_parser(
         "schedule-wiki",
         parents=[common],
-        help="하루 1회 자동 위키 동기화 예약 켜기/끄기/상태 확인 (기본 매일 22:00)",
+        help="정기 자동 위키 동기화 예약 켜기/끄기/상태 확인 (기본 매 1시간마다, 변경 시 업로드)",
     )
     p_sched.add_argument(
         "action",
@@ -4098,9 +4221,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="예약 동작 (on|off|status, 기본: status)",
     )
     p_sched.add_argument(
+        "--every",
+        type=int,
+        default=DEFAULT_WIKI_SCHEDULE_MINUTES,
+        help="반복 주기(분, 기본: 60 = 1시간마다)",
+    )
+    p_sched.add_argument(
         "--time",
-        default=DEFAULT_WIKI_SCHEDULE_TIME,
-        help="매일 실행 시각 (HH:MM, 기본: 22:00)",
+        default=None,
+        help="하루 1회 고정 시각으로 설정할 때 지정 (HH:MM, 예: 22:00)",
     )
     p_sched.add_argument("--vault", default=None, help="로컬 볼트 경로 지정")
 
@@ -4143,9 +4272,10 @@ def _print_human(command: str, result: dict[str, Any]) -> None:
             print(f"초기 위키 동기화 완료: {ws.get('synced', 0)}건 업로드")
         sched = result.get("wiki_schedule")
         if isinstance(sched, dict) and sched.get("enabled"):
+            label = sched.get("schedule_label") or _format_schedule_label(sched)
             print(
-                f"매일 {sched.get('time', DEFAULT_WIKI_SCHEDULE_TIME)} 자동 위키 동기화 예약 완료 "
-                f"(끄기: ilson cloud schedule-wiki off)"
+                f"{label} 자동 위키 동기화 예약 완료 "
+                f"(변경 시 자동 업로드 · 끄기: ilson cloud schedule-wiki off)"
             )
     elif command == "status":
         if not result["paired"]:
@@ -4159,26 +4289,29 @@ def _print_human(command: str, result: dict[str, Any]) -> None:
         print(f"로컬 발행 이력: {result.get('published_count', 0)}건")
         ws = result.get("wiki_schedule")
         if isinstance(ws, dict) and ws.get("enabled"):
-            print(f"정기 위키 동기화: 켜짐 (매일 {ws.get('time', DEFAULT_WIKI_SCHEDULE_TIME)})")
+            label = ws.get("schedule_label") or _format_schedule_label(ws)
+            print(f"정기 위키 동기화: 켜짐 ({label}, 변경 시 자동)")
         else:
             print("정기 위키 동기화: 꺼짐 (켜기: ilson cloud schedule-wiki on)")
     elif command == "schedule-wiki":
         act = result.get("action")
         if act == "on":
+            label = result.get("schedule_label") or _format_schedule_label(result)
             print(
-                f"정기 위키 동기화 예약 완료: 매일 {result.get('time')} "
-                f"(볼트 {result.get('vault')}, 대상 {result.get('target')})"
+                f"정기 위키 동기화 예약 완료: {label} (변경 시 자동 업로드, "
+                f"볼트 {result.get('vault')}, 대상 {result.get('target')})"
             )
         elif act == "off":
             print(f"정기 위키 동기화 예약 해제 완료 ({result.get('target')})")
         else:
             if result.get("enabled"):
+                label = result.get("schedule_label") or _format_schedule_label(result)
                 print(
-                    f"정기 위키 동기화: 켜짐 (매일 {result.get('time')}, "
+                    f"정기 위키 동기화: 켜짐 ({label}, "
                     f"볼트 {result.get('vault') or '기본'}, 대상 {result.get('target')})"
                 )
             else:
-                print("정기 위키 동기화: 꺼짐 (켜기: ilson cloud schedule-wiki on --time 22:00)")
+                print("정기 위키 동기화: 꺼짐 (켜기: ilson cloud schedule-wiki on)")
     elif command == "sync":
         h = result.get("handoffs", {})
         p = result.get("publishes", {})
@@ -4202,6 +4335,8 @@ def _print_human(command: str, result: dict[str, Any]) -> None:
     elif command == "sync-wiki":
         if not result.get("vault"):
             print("위키 동기화: 로컬 볼트 폴더를 찾지 못했습니다 (--vault로 경로 지정 가능).")
+        elif result.get("skipped_unchanged"):
+            print(f"위키 동기화: 변경된 문서 없음 (건너뜀 · 볼트 {result.get('vault')})")
         elif result.get("dry_run"):
             print(
                 f"위키 동기화(dry-run): 대상 {result.get('synced', 0)}건 "
@@ -4275,7 +4410,8 @@ def main(
                     result["wiki_schedule"] = schedule_wiki_sync(
                         home,
                         action="on",
-                        time_str=str(getattr(args, "schedule_time", DEFAULT_WIKI_SCHEDULE_TIME)),
+                        time_str=getattr(args, "schedule_time", None),
+                        interval_minutes=getattr(args, "every", DEFAULT_WIKI_SCHEDULE_MINUTES),
                         vault=vault_arg,
                     )
                 except CloudBridgeError as sched_err:
@@ -4300,13 +4436,15 @@ def main(
                 home,
                 vault=getattr(args, "vault", None),
                 dry_run=bool(args.dry_run),
+                if_changed=bool(getattr(args, "if_changed", False)),
                 http_send=http_send,
             )
         elif args.command == "schedule-wiki":
             result = schedule_wiki_sync(
                 home,
                 action=str(getattr(args, "action", "status")),
-                time_str=str(getattr(args, "time", DEFAULT_WIKI_SCHEDULE_TIME)),
+                time_str=getattr(args, "time", None),
+                interval_minutes=getattr(args, "every", DEFAULT_WIKI_SCHEDULE_MINUTES),
                 vault=getattr(args, "vault", None),
             )
         elif args.command == "worker":
