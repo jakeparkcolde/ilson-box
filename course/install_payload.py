@@ -182,9 +182,19 @@ ECC_HARNESS_FILES = {
 for _ecc in ECC_HARNESS_FILES:
     KNOWN_HELPER_SHA256.setdefault(_ecc, set())
 
+# Exact origin/main (7698338) bytes before ilson-autosave skill & CLI integration.
+KNOWN_HELPER_SHA256.setdefault('ilson.py', set()).add('30121a8e1ee78d70d199705d8f64aa9a5b92aef9a01c3f8616bae0bc772a3a9a')
+KNOWN_HELPER_SHA256.setdefault('install_payload.py', set()).add('ade012c912a809e7a850fa3eebddea79dd5c4788966b5c2509867a799fd46a58')
+AUTOSAVE_FILES = {
+    'autosave.py',
+    'skills/ilson-autosave/SKILL.md',
+}
+for _autosave in AUTOSAVE_FILES:
+    KNOWN_HELPER_SHA256.setdefault(_autosave, set())
+
 ADMIN_FILES = {'web-admin-server.py', 'web-admin.py', 'runtime_gate.py', 'ilson_platform.py', 'replies_draft.py', 'access_policy.py', 'course_admin.py', 'approval_actions.py', 'approval_store.py', 'approval_dispatch.py', 'cloud_bridge.py', 'social/__init__.py', 'social/http.py', 'social/meta_publish.py'}
 WEB_FILES = {'web/course.js', 'web/usage-history.css', 'web/current/base.css', 'web/current/shell.css', 'web/usage-history.js', 'web/course.html', 'web/course.css'}
-ALLOWED_FILES = set(KNOWN_HELPER_SHA256) | ADMIN_FILES | WEB_FILES | ECC_HARNESS_FILES | {'course_update.py'}
+ALLOWED_FILES = set(KNOWN_HELPER_SHA256) | ADMIN_FILES | WEB_FILES | ECC_HARNESS_FILES | AUTOSAVE_FILES | {'course_update.py'}
 
 
 def digest(data):
