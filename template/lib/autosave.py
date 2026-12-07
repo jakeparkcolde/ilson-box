@@ -46,7 +46,9 @@ MIN_EVERY_MINUTES = 5
 MAX_EVERY_MINUTES = 1440
 
 MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MiB
-MAX_CONTENT_SCAN_BYTES = 2 * 1024 * 1024  # 2 MiB
+MAX_CONTENT_SCAN_BYTES = MAX_FILE_BYTES  # Fail-closed: scan all candidate files up to MAX_FILE_BYTES
+SCAN_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming chunks
+SCAN_OVERLAP_BYTES = 4096  # 4 KiB overlap across chunk boundaries
 MAX_DIFF_BYTES = 512 * 1024  # 512 KiB
 
 MAC_SCHEDULE_LABEL = "com.ilson.autosave"
@@ -333,8 +335,10 @@ def _run_git(
             raise AutosaveError("보안 정책상 ilson autosave는 원격 푸시를 실행하지 않습니다.")
     run_env = os.environ.copy()
     run_env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    run_env["GIT_LITERAL_PATHSPECS"] = "1"
     if env:
         run_env.update(env)
+        run_env["GIT_LITERAL_PATHSPECS"] = "1"
     cmd = ["git", *args]
     try:
         proc = subprocess.run(
@@ -412,10 +416,10 @@ def _resolve_head(repo_root: Path) -> tuple[Optional[str], Optional[str]]:
     return head_oid, head_tree
 
 
-def _parse_porcelain_z(raw: bytes) -> list[tuple[str, str]]:
-    """Parse ``git status --porcelain=v1 -z`` into [(xy, path), ...]."""
+def _parse_porcelain_z_detailed(raw: bytes) -> list[tuple[str, str, Optional[str]]]:
+    """Parse ``git status --porcelain=v1 -z`` into [(xy, path, orig_path), ...]."""
     tokens = raw.split(b"\0")
-    entries: list[tuple[str, str]] = []
+    entries: list[tuple[str, str, Optional[str]]] = []
     i = 0
     n = len(tokens)
     while i < n:
@@ -425,21 +429,32 @@ def _parse_porcelain_z(raw: bytes) -> list[tuple[str, str]]:
             continue
         xy = tok[:2].decode("ascii", errors="replace")
         path = os.fsdecode(tok[3:])
-        entries.append((xy, path))
+        orig_path: Optional[str] = None
         if "R" in xy or "C" in xy:
             if i < n:
+                orig_path = os.fsdecode(tokens[i])
                 i += 1
+        entries.append((xy, path, orig_path))
     return entries
 
 
-def _git_status_entries(repo_root: Path) -> list[tuple[str, str]]:
+def _parse_porcelain_z(raw: bytes) -> list[tuple[str, str]]:
+    """Parse ``git status --porcelain=v1 -z`` into [(xy, path), ...]."""
+    return [(xy, path) for xy, path, _ in _parse_porcelain_z_detailed(raw)]
+
+
+def _git_status_entries_detailed(repo_root: Path) -> list[tuple[str, str, Optional[str]]]:
     rc, out, err = _run_git(
         repo_root,
         ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
     )
     if rc != 0:
         raise AutosaveError(f"git status 실행 실패: {err.decode('utf-8', errors='replace').strip()}")
-    return _parse_porcelain_z(out)
+    return _parse_porcelain_z_detailed(out)
+
+
+def _git_status_entries(repo_root: Path) -> list[tuple[str, str]]:
+    return [(xy, path) for xy, path, _ in _git_status_entries_detailed(repo_root)]
 
 
 def _git_config_get(repo_root: Path, key: str) -> str:
@@ -511,7 +526,7 @@ def check_blocked_path(relpath: str) -> Optional[str]:
     leaf = lower_parts[-1]
     if leaf in BLOCKED_DIR_PARTS:
         return f"blocked_dir:{leaf}"
-    if leaf == ".env" or leaf.startswith(".env."):
+    if leaf in (".env", ".envrc") or leaf.startswith((".env.", ".env-", ".env_")):
         return "blocked_path:dotenv"
     if leaf in BLOCKED_EXACT_NAMES:
         return f"blocked_path:{leaf}"
@@ -533,6 +548,31 @@ def scan_bytes_for_secrets(data: bytes) -> list[str]:
         if rx.search(view):
             matched.append(rule_name)
     return matched
+
+
+def scan_file_for_secrets(path: Path) -> list[str]:
+    """Stream-scan a file up to MAX_CONTENT_SCAN_BYTES with overlap. NEVER returns secret values."""
+    matched: set[str] = set()
+    with path.open("rb") as fh:
+        head = fh.read(2)
+        if not head:
+            return []
+        if head in UTF16_BOMS:
+            rest = fh.read(MAX_CONTENT_SCAN_BYTES - len(head))
+            return scan_bytes_for_secrets(head + rest)
+        carry = head
+        remaining = MAX_CONTENT_SCAN_BYTES - len(head)
+        while True:
+            chunk = fh.read(min(SCAN_CHUNK_BYTES, remaining)) if remaining > 0 else b""
+            buf = carry + chunk
+            for rule_name, rx in SECRET_PATTERNS:
+                if rule_name not in matched and rx.search(buf):
+                    matched.add(rule_name)
+            remaining -= len(chunk)
+            if not chunk or remaining <= 0:
+                break
+            carry = buf[-SCAN_OVERLAP_BYTES:]
+    return [name for name, _ in SECRET_PATTERNS if name in matched]
 
 
 def _is_within_root(target: Path, root: Path) -> bool:
@@ -567,16 +607,22 @@ def _check_symlink_escape_for_working_path(repo_root: Path, relpath: str) -> tup
         return True, None
 
 
-def _check_symlink_target_within_repo(repo_root: Path, relpath: str, link_target: str) -> bool:
-    """Return True if a symlink at relpath pointing to link_target stays inside repo_root."""
-    root_resolved = repo_root.resolve()
-    link_path = (repo_root / relpath).parent
+def _resolve_symlink_target_path(repo_root: Path, relpath: str, link_target: str) -> Optional[Path]:
+    """Resolve a symlink target relative to relpath's parent inside repo_root."""
+    link_dir = (repo_root / relpath).parent
     raw = Path(link_target)
     try:
-        candidate = raw.resolve(strict=False) if raw.is_absolute() else (link_path / raw).resolve(strict=False)
-        return _is_within_root(candidate, root_resolved)
+        return raw.resolve(strict=False) if raw.is_absolute() else (link_dir / raw).resolve(strict=False)
     except (OSError, RuntimeError):
+        return None
+
+
+def _check_symlink_target_within_repo(repo_root: Path, relpath: str, link_target: str) -> bool:
+    """Return True if a symlink at relpath pointing to link_target stays inside repo_root."""
+    candidate = _resolve_symlink_target_path(repo_root, relpath, link_target)
+    if candidate is None:
         return False
+    return _is_within_root(candidate, repo_root.resolve())
 
 
 def _scan_working_file(repo_root: Path, relpath: str) -> Optional[dict[str, Any]]:
@@ -615,14 +661,12 @@ def _scan_working_file(repo_root: Path, relpath: str) -> Optional[dict[str, Any]
     if st.st_size > MAX_FILE_BYTES:
         return {"path": relpath, "reason": "size_limit", "rules": ["size_limit"], "bytes": st.st_size}
 
-    if st.st_size <= MAX_CONTENT_SCAN_BYTES:
-        try:
-            data = full_path.read_bytes()
-        except OSError:
-            return {"path": relpath, "reason": "unreadable", "rules": ["unreadable"]}
-        secret_rules = scan_bytes_for_secrets(data)
-        if secret_rules:
-            return {"path": relpath, "reason": "secret_content", "rules": secret_rules}
+    try:
+        secret_rules = scan_file_for_secrets(full_path)
+    except OSError:
+        return {"path": relpath, "reason": "unreadable", "rules": ["unreadable"]}
+    if secret_rules:
+        return {"path": relpath, "reason": "secret_content", "rules": secret_rules}
 
     return None
 
@@ -661,10 +705,19 @@ def _scan_staged_file(repo_root: Path, relpath: str, x_status: str) -> Optional[
 
     if mode == "120000":
         rc_l, out_l, _ = _run_git(repo_root, ["cat-file", "-p", oid])
-        if rc_l == 0:
-            link_target = out_l.decode("utf-8", errors="replace")
-            if not _check_symlink_target_within_repo(repo_root, relpath, link_target):
-                return {"path": relpath, "reason": "symlink_escape", "rules": ["symlink_escape"]}
+        if rc_l != 0:
+            return {"path": relpath, "reason": "unreadable", "rules": ["unreadable"]}
+        link_target = out_l.decode("utf-8", errors="replace")
+        resolved_target = _resolve_symlink_target_path(repo_root, relpath, link_target)
+        if resolved_target is None or not _is_within_root(resolved_target, repo_root.resolve()):
+            return {"path": relpath, "reason": "symlink_escape", "rules": ["symlink_escape"]}
+        try:
+            target_rel = resolved_target.relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            return {"path": relpath, "reason": "symlink_escape", "rules": ["symlink_escape"]}
+        target_rule = check_blocked_path(target_rel)
+        if target_rule is not None:
+            return {"path": relpath, "reason": "blocked_path", "rules": [target_rule]}
         return None
 
     rc_s, out_s, _ = _run_git(repo_root, ["cat-file", "-s", oid])
@@ -673,18 +726,17 @@ def _scan_staged_file(repo_root: Path, relpath: str, x_status: str) -> Optional[
     try:
         blob_size = int(out_s.decode("ascii").strip())
     except ValueError:
-        blob_size = 0
+        return {"path": relpath, "reason": "unreadable", "rules": ["unreadable"]}
 
     if blob_size > MAX_FILE_BYTES:
         return {"path": relpath, "reason": "size_limit", "rules": ["size_limit"], "bytes": blob_size}
 
-    if blob_size <= MAX_CONTENT_SCAN_BYTES:
-        rc_b, data, _ = _run_git(repo_root, ["cat-file", "-p", oid])
-        if rc_b != 0:
-            return {"path": relpath, "reason": "unreadable", "rules": ["unreadable"]}
-        secret_rules = scan_bytes_for_secrets(data)
-        if secret_rules:
-            return {"path": relpath, "reason": "secret_content", "rules": secret_rules}
+    rc_b, data, _ = _run_git(repo_root, ["cat-file", "-p", oid])
+    if rc_b != 0:
+        return {"path": relpath, "reason": "unreadable", "rules": ["unreadable"]}
+    secret_rules = scan_bytes_for_secrets(data)
+    if secret_rules:
+        return {"path": relpath, "reason": "secret_content", "rules": secret_rules}
 
     return None
 
@@ -896,7 +948,8 @@ def cmd_commit(
 ) -> dict[str, Any]:
     """Create a safe local commit on current branch. NEVER runs git push."""
     repo_root, git_dir = _resolve_repo_context(repo_dir)
-    entries = _git_status_entries(repo_root)
+    detailed_entries = _git_status_entries_detailed(repo_root)
+    entries = [(xy, rel) for xy, rel, _ in detailed_entries]
     in_progress = _detect_in_progress_operation(git_dir, entries)
     if in_progress:
         raise AutosaveBlockedError(
@@ -1000,6 +1053,27 @@ def cmd_commit(
                     f"파일 스테이징 실패: {err_add.decode('utf-8', errors='replace').strip()}"
                 )
 
+    # Guard against empty staged diff (e.g., AD: staged new file then deleted from working tree)
+    head_oid, _ = _resolve_head(repo_root)
+    if head_oid is not None:
+        rc_diff, _, _ = _run_git(repo_root, ["diff", "--cached", "--quiet"])
+        has_staged_changes = rc_diff != 0
+    else:
+        rc_ls, out_ls, _ = _run_git(repo_root, ["ls-files", "--cached", "-z"])
+        has_staged_changes = rc_ls == 0 and bool(out_ls.strip(b"\0"))
+    if not has_staged_changes:
+        return {
+            "ok": True,
+            "committed": False,
+            "dry_run": False,
+            "repo": str(repo_root),
+            "branch": _current_branch_name(repo_root),
+            "mode": mode,
+            "reason": "nothing_to_commit",
+            "files": [],
+            "excluded": excluded_auto,
+        }
+
     author_args = _fallback_author_c_args(repo_root)
     rc_commit, out_commit, err_commit = _run_git(
         repo_root,
@@ -1071,7 +1145,8 @@ def cmd_snapshot(
     NEVER runs git push.
     """
     repo_root, git_dir = _resolve_repo_context(repo_dir)
-    entries = _git_status_entries(repo_root)
+    detailed_entries = _git_status_entries_detailed(repo_root)
+    entries = [(xy, rel) for xy, rel, _ in detailed_entries]
     in_progress = _detect_in_progress_operation(git_dir, entries)
     if in_progress:
         raise AutosaveBlockedError(
@@ -1123,20 +1198,29 @@ def cmd_snapshot(
                 if meta.startswith(b"160000 "):
                     submodules.add(os.fsdecode(raw_p))
 
-    # Classify working tree deltas
+    # Classify working tree deltas (including staged rename sources so old paths are removed)
     included_paths: list[str] = []
     deleted_paths: list[str] = []
     skipped_files: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
+    deleted_seen: set[str] = set()
 
-    for xy, relpath in entries:
+    for xy, relpath, orig_path in detailed_entries:
+        if "R" in xy and orig_path and orig_path not in submodules:
+            orig_full = repo_root / orig_path
+            if not orig_full.exists() and not orig_full.is_symlink() and orig_path not in deleted_seen:
+                deleted_paths.append(orig_path)
+                deleted_seen.add(orig_path)
+
         if relpath in seen_paths or relpath in submodules:
             continue
         seen_paths.add(relpath)
 
         full_path = repo_root / relpath
         if not full_path.exists() and not full_path.is_symlink():
-            deleted_paths.append(relpath)
+            if relpath not in deleted_seen:
+                deleted_paths.append(relpath)
+                deleted_seen.add(relpath)
             continue
 
         issue = _scan_working_file(repo_root, relpath)
@@ -1342,8 +1426,13 @@ def cmd_snapshot(
     }
 
 
-def _validate_restore_relpath(repo_root: Path, relpath: str) -> str:
-    """Validate --file path: reject empty, absolute, drive-letter, traversal, or symlink escape."""
+def _validate_restore_relpath(
+    repo_root: Path,
+    relpath: str,
+    *,
+    git_dir: Optional[Path] = None,
+) -> str:
+    """Validate restore path: reject empty, absolute, traversal, .git, and ANY parent/target symlink."""
     if not isinstance(relpath, str) or not relpath.strip() or "\x00" in relpath:
         raise AutosaveBlockedError("복구할 파일 경로가 비어 있거나 올바르지 않습니다.")
     raw = relpath.strip()
@@ -1353,9 +1442,30 @@ def _validate_restore_relpath(repo_root: Path, relpath: str) -> str:
     parts = norm.split("/")
     if any(part in ("..", "") for part in parts):
         raise AutosaveBlockedError(f"상위 경로 이동(..)은 허용하지 않습니다: {relpath}")
-    escaped, _ = _check_symlink_escape_for_working_path(repo_root, norm)
-    if escaped:
-        raise AutosaveBlockedError(f"저장소 바깥을 가리키는 심볼릭 링크 경로는 복구할 수 없습니다: {relpath}")
+    if any(part.lower() == ".git" for part in parts):
+        raise AutosaveBlockedError(f".git 메타데이터 경로는 복구 대상으로 허용하지 않습니다: {relpath}")
+
+    # Reject ANY symlink/reparse point in parent directories OR target file (even if pointing inside repo!)
+    cur = repo_root
+    for part in parts[:-1]:
+        cur = cur / part
+        if _is_link_or_reparse(cur):
+            raise AutosaveBlockedError(f"심볼릭 링크 디렉터리 아래로는 복구할 수 없습니다: {relpath}")
+    dest = cur / parts[-1]
+    if _is_link_or_reparse(dest):
+        raise AutosaveBlockedError(f"심볼릭 링크 파일은 복구 대상으로 덮어쓸 수 없습니다: {relpath}")
+
+    root_resolved = repo_root.resolve()
+    try:
+        dest_resolved = dest.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise AutosaveBlockedError(f"복구 경로를 확인할 수 없습니다: {relpath}") from exc
+    if not _is_within_root(dest_resolved, root_resolved):
+        raise AutosaveBlockedError(f"저장소 바깥 경로는 복구할 수 없습니다: {relpath}")
+    if git_dir is not None:
+        git_resolved = git_dir.resolve()
+        if dest_resolved == git_resolved or _is_within_root(dest_resolved, git_resolved):
+            raise AutosaveBlockedError(f".git 메타데이터 경로는 복구할 수 없습니다: {relpath}")
     return norm
 
 
@@ -1449,7 +1559,7 @@ def cmd_restore(
 
     validated_file: Optional[str] = None
     if file_path is not None:
-        validated_file = _validate_restore_relpath(repo_root, file_path)
+        validated_file = _validate_restore_relpath(repo_root, file_path, git_dir=git_dir)
 
     tree_files = _tree_entries(repo_root, commit_oid, file_filter=validated_file)
     if validated_file is not None and not tree_files:
@@ -1461,7 +1571,7 @@ def cmd_restore(
     restore_plan: list[tuple[str, str, str, bytes]] = []
 
     for mode, blob_oid, relpath in tree_files:
-        safe_rel = _validate_restore_relpath(repo_root, relpath)
+        safe_rel = _validate_restore_relpath(repo_root, relpath, git_dir=git_dir)
         rc_b, target_bytes, err_b = _run_git(repo_root, ["cat-file", "-p", blob_oid])
         if rc_b != 0:
             raise AutosaveError(
@@ -1542,19 +1652,28 @@ def cmd_restore(
 
     restored_paths: list[str] = []
     for mode, _, safe_rel, target_bytes in restore_plan:
+        _validate_restore_relpath(repo_root, safe_rel, git_dir=git_dir)
         dest = repo_root / safe_rel
-        escaped, _ = _check_symlink_escape_for_working_path(repo_root, safe_rel)
-        if escaped:
-            raise AutosaveBlockedError(f"저장소 바깥 심볼릭 링크 경로 차단: {safe_rel}")
-        if mode == "120000":
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.exists() or dest.is_symlink():
-                dest.unlink()
-            os.symlink(target_bytes.decode("utf-8", errors="surrogateescape"), dest)
-        else:
-            if dest.is_symlink():
-                dest.unlink()
-            _atomic_write_bytes(dest, target_bytes, executable=(mode == "100755"))
+        if dest.is_dir() and not dest.is_symlink():
+            raise AutosaveError(f"복구 대상 경로가 이미 디렉터리여서 덮어쓸 수 없습니다: {safe_rel}")
+        # Ensure no parent component is an existing regular file
+        cur_parent = repo_root
+        for seg in safe_rel.split("/")[:-1]:
+            cur_parent = cur_parent / seg
+            if cur_parent.exists() and not cur_parent.is_dir():
+                raise AutosaveError(f"복구 상위 경로가 디렉터리가 아닙니다: {safe_rel}")
+        try:
+            if mode == "120000":
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.exists() or dest.is_symlink():
+                    raise AutosaveBlockedError(f"심볼릭 링크 경로 충돌로 복구를 중단합니다: {safe_rel}")
+                os.symlink(target_bytes.decode("utf-8", errors="surrogateescape"), dest)
+            else:
+                _atomic_write_bytes(dest, target_bytes, executable=(mode == "100755"))
+        except AutosaveError:
+            raise
+        except OSError as exc:
+            raise AutosaveError(f"파일 복구 중 오류가 발생했습니다 ({safe_rel}): {exc}") from exc
         restored_paths.append(safe_rel)
 
     return {
@@ -1654,7 +1773,11 @@ def _install_os_scheduler(
 
         log_dir = home_path / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
+        if _is_link_or_reparse(agents_dir):
+            raise AutosaveError(f"보안 오류: LaunchAgents 경로가 심볼릭 링크입니다 ({agents_dir})")
         agents_dir.mkdir(parents=True, exist_ok=True)
+        if _is_link_or_reparse(plist_path):
+            raise AutosaveError(f"보안 오류: 예약 plist 파일이 심볼릭 링크입니다 ({plist_path})")
         log_file = str(log_dir / "autosave.log")
 
         plist_obj: dict[str, Any] = {
@@ -1676,7 +1799,9 @@ def _install_os_scheduler(
             "StandardErrorPath": log_file,
         }
         plist_bytes = plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML, sort_keys=True)
-        plist_path.write_bytes(plist_bytes)
+        if _is_link_or_reparse(plist_path):
+            raise AutosaveError(f"보안 오류: 예약 plist 파일이 심볼릭 링크입니다 ({plist_path})")
+        _atomic_write_bytes(plist_path, plist_bytes, executable=False)
 
         runner(["launchctl", "bootout", f"{domain}/{MAC_SCHEDULE_LABEL}"])
         rc, _, err = runner(["launchctl", "bootstrap", domain, str(plist_path)])
@@ -1713,19 +1838,35 @@ def _install_os_scheduler(
         ])
         if rc != 0:
             tr_cmd = f'"{exe}" {arg_str}'
-            rc2, _, err2 = runner([
-                "schtasks",
-                "/Create",
-                "/F",
-                "/SC",
-                "MINUTE",
-                "/MO",
-                str(int(every_minutes)),
-                "/TN",
-                WIN_SCHEDULE_TASK,
-                "/TR",
-                tr_cmd,
-            ])
+            if int(every_minutes) == 1440:
+                fb_cmd = [
+                    "schtasks",
+                    "/Create",
+                    "/F",
+                    "/SC",
+                    "DAILY",
+                    "/MO",
+                    "1",
+                    "/TN",
+                    WIN_SCHEDULE_TASK,
+                    "/TR",
+                    tr_cmd,
+                ]
+            else:
+                fb_cmd = [
+                    "schtasks",
+                    "/Create",
+                    "/F",
+                    "/SC",
+                    "MINUTE",
+                    "/MO",
+                    str(int(every_minutes)),
+                    "/TN",
+                    WIN_SCHEDULE_TASK,
+                    "/TR",
+                    tr_cmd,
+                ]
+            rc2, _, err2 = runner(fb_cmd)
             if rc2 != 0:
                 raise AutosaveError(
                     f"Windows 작업 스케줄러 등록에 실패했습니다: {(err or err2).strip()[:160]}"
@@ -1821,7 +1962,7 @@ def cmd_on(
     command_runner: Optional[CommandRunner] = None,
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    home_path = Path(home).expanduser()
+    home_path = Path(home).expanduser().resolve()
     if _is_sandbox(home_path):
         raise AutosaveError("샌드박스 환경에서는 백그라운드 자동 백업 예약을 등록할 수 없습니다.")
 
@@ -1876,7 +2017,7 @@ def cmd_off(
     command_runner: Optional[CommandRunner] = None,
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    home_path = Path(home).expanduser()
+    home_path = Path(home).expanduser().resolve()
     plat = _resolve_platform(platform_name)
     state_path = _repos_state_path(home_path)
     saved = _read_private_json(state_path, default={})
@@ -1942,7 +2083,7 @@ def cmd_run_scheduled(
     max_refs: int = DEFAULT_MAX_REFS,
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    home_path = Path(home).expanduser()
+    home_path = Path(home).expanduser().resolve()
     state_path = _repos_state_path(home_path)
     saved = _read_private_json(state_path, default={})
     if not isinstance(saved, dict):
@@ -1994,7 +2135,7 @@ def cmd_status(
     launch_agents_dir: Optional[Path | str] = None,
     command_runner: Optional[CommandRunner] = None,
 ) -> dict[str, Any]:
-    home_path = Path(home).expanduser()
+    home_path = Path(home).expanduser().resolve()
     scheduler = _inspect_scheduler_state(
         home_path,
         platform_name=platform_name,
@@ -2083,12 +2224,21 @@ def cmd_install_skill(
         base = Path(home).expanduser().resolve()
 
     dest = base / ".claude" / "skills" / "ilson-autosave" / "SKILL.md"
-    for parent in (base / ".claude", base / ".claude" / "skills", dest.parent, dest):
+    for parent in (base / ".claude", base / ".claude" / "skills", dest.parent):
         if _is_link_or_reparse(parent):
             raise AutosaveError(f"보안 오류: 스킬 설치 경로에 심볼릭 링크가 있습니다 ({parent})")
+        if parent.exists() and not parent.is_dir():
+            raise AutosaveError(f"스킬 설치 상위 경로가 디렉터리가 아닙니다 ({parent})")
+    if _is_link_or_reparse(dest):
+        raise AutosaveError(f"보안 오류: 스킬 설치 대상이 심볼릭 링크입니다 ({dest})")
+    if dest.exists() and dest.is_dir():
+        raise AutosaveError(f"스킬 설치 대상이 이미 디렉터리입니다 ({dest})")
 
     data = src.read_bytes()
-    _atomic_write_bytes(dest, data, executable=False)
+    try:
+        _atomic_write_bytes(dest, data, executable=False)
+    except OSError as exc:
+        raise AutosaveError(f"스킬 파일 설치 중 오류가 발생했습니다 ({dest}): {exc}") from exc
     return {
         "ok": True,
         "source": str(src),
@@ -2221,12 +2371,19 @@ def _format_human(cmd: str, result: dict[str, Any]) -> str:
 
 
 def _extract_leading_home(argv: list[str]) -> tuple[Optional[str], list[str]]:
-    """Allow --home before or after subcommand cleanly."""
+    """Parse leading global --home / --home=... ONLY before the subcommand token."""
     home_val: Optional[str] = None
     rest: list[str] = []
     i = 0
     while i < len(argv):
         tok = argv[i]
+        if tok == "--":
+            rest.extend(argv[i:])
+            break
+        if not tok.startswith("-"):
+            # Reached subcommand: stop parsing leading options so subcommand args like -m "--home=x" stay intact
+            rest.extend(argv[i:])
+            break
         if tok == "--home" and i + 1 < len(argv):
             home_val = argv[i + 1]
             i += 2
@@ -2241,6 +2398,9 @@ def _extract_leading_home(argv: list[str]) -> tuple[Optional[str], list[str]]:
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    common_home = argparse.ArgumentParser(add_help=False)
+    common_home.add_argument("--home", default=None, help="ilson 상태 홈 경로")
+
     parser = argparse.ArgumentParser(
         prog="ilson autosave",
         description="안전 로컬 Git 커밋 및 백그라운드 그림자 스냅샷 도구 (원격 git push는 실행하지 않음)",
@@ -2248,55 +2408,55 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--home", default=None, help="ilson 상태 홈 경로")
     sub = parser.add_subparsers(dest="command")
 
-    p_status = sub.add_parser("status", help="현재 저장소 상태·경고·스냅샷·예약 현황 조회")
+    p_status = sub.add_parser("status", parents=[common_home], help="현재 저장소 상태·경고·스냅샷·예약 현황 조회")
     p_status.add_argument("--repo", default=None, help="대상 Git 저장소 경로")
     p_status.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
-    p_check = sub.add_parser("check", help="비밀정보·차단 경로·크기 읽기 전용 사전 검사")
+    p_check = sub.add_parser("check", parents=[common_home], help="비밀정보·차단 경로·크기 읽기 전용 사전 검사")
     p_check.add_argument("--repo", default=None, help="대상 Git 저장소 경로")
     p_check.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
-    p_commit = sub.add_parser("commit", help="현재 브랜치에 안전한 로컬 커밋 생성 (git push 안 함)")
+    p_commit = sub.add_parser("commit", parents=[common_home], help="현재 브랜치에 안전한 로컬 커밋 생성 (git push 안 함)")
     p_commit.add_argument("--repo", default=None, help="대상 Git 저장소 경로")
     p_commit.add_argument("-m", "--message", default=None, help="커밋 메시지")
     p_commit.add_argument("--all", action="store_true", dest="stage_all", help="안전한 수정·새 파일 전체 포함")
     p_commit.add_argument("--dry-run", action="store_true", help="실제 커밋 없이 대상 파일과 메시지만 미리보기")
     p_commit.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
-    p_snap = sub.add_parser("snapshot", help="비침습 그림자 스냅샷 생성 (wip/auto-save/*)")
+    p_snap = sub.add_parser("snapshot", parents=[common_home], help="비침습 그림자 스냅샷 생성 (wip/auto-save/*)")
     p_snap.add_argument("--repo", default=None, help="대상 Git 저장소 경로")
     p_snap.add_argument("--if-changed", action="store_true", help="변경 사항이 없으면 새 스냅샷 생략")
     p_snap.add_argument("--max-refs", type=int, default=DEFAULT_MAX_REFS, help="유지할 최대 스냅샷 ref 수 (기본 7)")
     p_snap.add_argument("--dry-run", action="store_true", help="실제 저장 없이 대상 파일만 미리보기")
     p_snap.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
-    p_list = sub.add_parser("list", help="최근 wip/auto-save/* 스냅샷 목록 조회")
+    p_list = sub.add_parser("list", parents=[common_home], help="최근 wip/auto-save/* 스냅샷 목록 조회")
     p_list.add_argument("--repo", default=None, help="대상 Git 저장소 경로")
     p_list.add_argument("--limit", type=int, default=10, help="최대 표시 건수 (기본 10)")
     p_list.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
-    p_restore = sub.add_parser("restore", help="스냅샷 미리보기 또는 작업 폴더 복구 (기본 dry-run)")
+    p_restore = sub.add_parser("restore", parents=[common_home], help="스냅샷 미리보기 또는 작업 폴더 복구 (기본 dry-run)")
     p_restore.add_argument("ref_or_sha", help="복구할 스냅샷 ref 또는 커밋 SHA")
     p_restore.add_argument("--file", default=None, dest="file_path", help="복구할 단일 상대 파일 경로")
     p_restore.add_argument("--repo", default=None, help="대상 Git 저장소 경로")
     p_restore.add_argument("--apply", action="store_true", help="실제 파일 복구 적용 (직전 안전 스냅샷 자동 생성)")
     p_restore.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
-    p_on = sub.add_parser("on", help="백그라운드 정기 그림자 스냅샷 예약 켜기")
+    p_on = sub.add_parser("on", parents=[common_home], help="백그라운드 정기 그림자 스냅샷 예약 켜기")
     p_on.add_argument("--repo", default=None, help="등록할 Git 저장소 경로")
     p_on.add_argument("--every", type=int, default=DEFAULT_EVERY_MINUTES, help="실행 주기(분, 5~1440, 기본 60)")
     p_on.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
-    p_off = sub.add_parser("off", help="백그라운드 정기 그림자 스냅샷 예약 끄기")
+    p_off = sub.add_parser("off", parents=[common_home], help="백그라운드 정기 그림자 스냅샷 예약 끄기")
     p_off.add_argument("--repo", default=None, help="해제할 Git 저장소 경로")
     p_off.add_argument("--all", action="store_true", dest="remove_all", help="등록된 모든 저장소 해제 및 예약 삭제")
     p_off.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
-    p_run = sub.add_parser("run-scheduled", help="등록된 모든 저장소에 대해 정기 스냅샷 1회 실행")
+    p_run = sub.add_parser("run-scheduled", parents=[common_home], help="등록된 모든 저장소에 대해 정기 스냅샷 1회 실행")
     p_run.add_argument("--max-refs", type=int, default=DEFAULT_MAX_REFS, help="유지할 최대 스냅샷 ref 수")
     p_run.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
-    p_skill = sub.add_parser("install-skill", help="ilson-autosave SKILL.md를 대상 볼트/폴더에 설치")
+    p_skill = sub.add_parser("install-skill", parents=[common_home], help="ilson-autosave SKILL.md를 대상 볼트/폴더에 설치")
     p_skill.add_argument("--target", default=None, help="설치 대상 루트 폴더 (기본: 볼트 또는 ilson 홈)")
     p_skill.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
@@ -2323,12 +2483,12 @@ def main(
         return 2
 
     home_str = (
-        extracted_home
-        or args.home
+        args.home
+        or extracted_home
         or os.environ.get("ILSON_HOME")
         or str(Path.home() / "ilson")
     )
-    home_path = Path(home_str).expanduser()
+    home_path = Path(home_str).expanduser().resolve()
     as_json = bool(getattr(args, "as_json", False))
 
     try:

@@ -834,5 +834,268 @@ class TestCliPackagingUpdateAndPublicSafety(unittest.TestCase):
             self.assertEqual(cp.hits(denylist, data), [], f"DENY hit in {rel}")
 
 
+class TestAdversarialReviewRegressions(unittest.TestCase):
+    """Dedicated regression tests for every P0-1..3, P1-1..4, and P2-1..5 review finding."""
+
+    def test_p0_1_secret_scan_covers_files_between_2mib_and_10mib_and_chunk_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_repo(Path(td) / "repo")
+            secret = "sk-" + "ant-" + "api03-" + "X" * 24
+
+            # 2.5 MiB dump.log with secret at the very end -> MUST be blocked by check, commit, snapshot
+            dump = repo / "dump.log"
+            dump.write_bytes((b"0" * (2_500_000)) + b"\n" + secret.encode("ascii") + b"\n")
+
+            chk = autosave.cmd_check(repo)
+            self.assertFalse(chk["ok"])
+            self.assertTrue(
+                any(i["path"] == "dump.log" and "anthropic_api_key" in (i.get("rules") or []) for i in chk["blocking_issues"])
+            )
+
+            with self.assertRaises(autosave.AutosaveBlockedError):
+                autosave.cmd_commit(repo, message="should block")
+
+            snap = autosave.cmd_snapshot(repo, now=NOW)
+            self.assertTrue(any(s["path"] == "dump.log" and s["reason"] == "secret_content" for s in snap["skipped"]))
+            snap_files = set(_git(repo, "ls-tree", "-r", "--name-only", snap["ref"]).stdout.splitlines())
+            self.assertNotIn("dump.log", snap_files)
+
+            # Also verify a secret straddling the exact 1 MiB chunk boundary is caught
+            boundary_file = repo / "boundary.log"
+            prefix_len = autosave.SCAN_CHUNK_BYTES - 10
+            boundary_file.write_bytes((b"A" * prefix_len) + b" " + secret.encode("ascii") + b"\n")
+            rules = autosave.scan_file_for_secrets(boundary_file)
+            self.assertIn("anthropic_api_key", rules)
+
+            # And staged 2.5 MiB blob with secret -> blocked fail-closed!
+            assert _git(repo, "add", "dump.log").returncode == 0
+            with self.assertRaises(autosave.AutosaveBlockedError):
+                autosave.cmd_commit(repo, message="staged large secret")
+
+    def test_p0_2_git_literal_pathspecs_prevents_glob_expansion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_repo(Path(td) / "repo")
+            # Filename containing wildcard '*' must NOT glob-stage blocked sibling 'a.pem'
+            (repo / "a*").write_text("literal star file\n", encoding="utf-8")
+            (repo / "a.pem").write_text("not a real key\n", encoding="utf-8")
+
+            res = autosave.cmd_commit(repo, message="literal pathspec", now=NOW)
+            self.assertTrue(res["committed"])
+            self.assertEqual(res["files"], ["a*"])
+            committed_tree = set(_git(repo, "ls-tree", "-r", "--name-only", "HEAD").stdout.splitlines())
+            self.assertIn("a*", committed_tree)
+            self.assertNotIn("a.pem", committed_tree)
+
+    def test_p0_3_restore_blocks_git_dir_and_in_repo_parent_or_target_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            repo = _init_repo(root / "repo")
+            (repo / "sub").mkdir()
+            (repo / "sub" / "file.txt").write_text("v1\n", encoding="utf-8")
+            snap = autosave.cmd_snapshot(repo, now=NOW)
+            self.assertTrue(snap["created"])
+
+            # 1. .git path components rejected in _validate_restore_relpath (case-insensitive)
+            for git_rel in (".git/config", ".GIT/hooks/post-checkout", "nested/.git/HEAD"):
+                with self.subTest(git_rel=git_rel):
+                    with self.assertRaises(autosave.AutosaveBlockedError):
+                        autosave._validate_restore_relpath(repo, git_rel, git_dir=repo / ".git")
+
+            # 2. In-repo parent symlink (even pointing to another safe dir inside repo!) rejected
+            (repo / "real_dir").mkdir()
+            (repo / "sub" / "file.txt").unlink()
+            (repo / "sub").rmdir()
+            os.symlink("real_dir", repo / "sub")
+            with self.assertRaises(autosave.AutosaveBlockedError):
+                autosave.cmd_restore(snap["sha"], repo_dir=repo, file_path="sub/file.txt", apply_restore=True)
+            self.assertFalse((repo / "real_dir" / "file.txt").exists())
+
+            # 3. In-repo target symlink (pointing to README.md inside repo!) rejected
+            (repo / "sub").unlink()
+            (repo / "sub").mkdir()
+            os.symlink("../README.md", repo / "sub" / "file.txt")
+            readme_before = (repo / "README.md").read_text(encoding="utf-8")
+            with self.assertRaises(autosave.AutosaveBlockedError):
+                autosave.cmd_restore(snap["sha"], repo_dir=repo, file_path="sub/file.txt", apply_restore=True)
+            self.assertEqual((repo / "README.md").read_text(encoding="utf-8"), readme_before)
+
+    def test_p1_1_snapshot_removes_renamed_source_path_no_ghost(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_repo(Path(td) / "repo")
+            (repo / "old.txt").write_text("original content\n", encoding="utf-8")
+            assert _git(repo, "add", "old.txt").returncode == 0
+            assert _git(repo, "commit", "-m", "add old").returncode == 0
+
+            # git mv old.txt new.txt (staged rename)
+            assert _git(repo, "mv", "old.txt", "new.txt").returncode == 0
+            snap = autosave.cmd_snapshot(repo, now=NOW)
+            self.assertTrue(snap["created"])
+            snap_files = set(_git(repo, "ls-tree", "-r", "--name-only", snap["ref"]).stdout.splitlines())
+            self.assertIn("new.txt", snap_files)
+            self.assertNotIn("old.txt", snap_files)
+
+    def test_p1_2_staged_symlink_to_blocked_path_and_unreadable_blob_fail_closed(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_repo(Path(td) / "repo")
+            (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            os.symlink(".env", repo / "alias.txt")
+            assert _git(repo, "add", "alias.txt").returncode == 0
+
+            # Staged in-repo symlink pointing to .env must be blocked!
+            chk = autosave.cmd_check(repo)
+            self.assertFalse(chk["ok"])
+            self.assertTrue(any(b["path"] == "alias.txt" and b["reason"] == "blocked_path" for b in chk["blocking_issues"]))
+            with self.assertRaises(autosave.AutosaveBlockedError):
+                autosave.cmd_commit(repo, message="blocked staged symlink")
+
+            # Fail-closed if cat-file -p fails on staged symlink
+            real_run_git = autosave._run_git
+
+            def fail_cat_file(r, args, **kw):
+                if args[:2] == ["cat-file", "-p"]:
+                    return 1, b"", b"corrupt object"
+                return real_run_git(r, args, **kw)
+
+            with mock.patch.object(autosave, "_run_git", side_effect=fail_cat_file):
+                issue = autosave._scan_staged_file(repo, "alias.txt", "A")
+            self.assertIsNotNone(issue)
+            self.assertEqual(issue["reason"], "unreadable")
+
+    def test_p1_3_windows_schtasks_fallback_uses_daily_for_1440_minutes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            home = root / "home"
+            repo = _init_repo(root / "repo")
+            calls: list[list[str]] = []
+
+            def ps_fail(cmd: list[str]) -> tuple[int, str, str]:
+                calls.append(list(cmd))
+                return (1, "", "no ps") if cmd[0] == "powershell.exe" else (0, "", "")
+
+            res = autosave.cmd_on(
+                home,
+                repo_dir=repo,
+                every_minutes=1440,
+                platform_name="windows",
+                python_exe=r"C:\Python\pythonw.exe",
+                script_path=LIB_DIR / "autosave.py",
+                command_runner=ps_fail,
+                now=NOW,
+            )
+            self.assertTrue(res["enabled"])
+            self.assertEqual(calls[1][:8], ["schtasks", "/Create", "/F", "/SC", "DAILY", "/MO", "1", "/TN"])
+
+    def test_p1_4_relative_home_is_resolved_to_absolute_in_schedulers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            repo = _init_repo(root / "repo")
+            agents_dir = root / "LaunchAgents"
+            rel_home = Path("relative-ilson-home")
+
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                res = autosave.cmd_on(
+                    rel_home,
+                    repo_dir=repo,
+                    every_minutes=30,
+                    platform_name="darwin",
+                    launch_agents_dir=agents_dir,
+                    python_exe="/usr/bin/python3",
+                    script_path=LIB_DIR / "autosave.py",
+                    command_runner=lambda c: (0, "", ""),
+                    now=NOW,
+                )
+            finally:
+                os.chdir(old_cwd)
+
+            plist_data = plistlib.loads((agents_dir / f"{autosave.MAC_SCHEDULE_LABEL}.plist").read_bytes())
+            home_arg = plist_data["ProgramArguments"][plist_data["ProgramArguments"].index("--home") + 1]
+            self.assertTrue(Path(home_arg).is_absolute())
+            self.assertEqual(Path(home_arg), (root / rel_home).resolve())
+            self.assertTrue(res["enabled"])
+
+    def test_p2_1_restore_over_directory_and_install_skill_over_file_raise_autosave_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            repo = _init_repo(root / "repo")
+            (repo / "item").write_text("file content\n", encoding="utf-8")
+            snap = autosave.cmd_snapshot(repo, now=NOW)
+            self.assertTrue(snap["created"])
+
+            # Replace file with a directory of the same name -> clean AutosaveError on restore --apply
+            (repo / "item").unlink()
+            (repo / "item").mkdir()
+            with self.assertRaises(autosave.AutosaveError):
+                autosave.cmd_restore(snap["sha"], repo_dir=repo, file_path="item", apply_restore=True)
+
+            # .claude exists as a regular file -> clean AutosaveError on install-skill
+            bad_target = root / "bad-vault"
+            bad_target.mkdir()
+            (bad_target / ".claude").write_text("not a dir\n", encoding="utf-8")
+            with self.assertRaises(autosave.AutosaveError):
+                autosave.cmd_install_skill(root / "home", target_dir=bad_target)
+
+    def test_p2_2_commit_all_handles_ad_staged_then_deleted_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_repo(Path(td) / "repo")
+            (repo / "ephemeral.txt").write_text("temp\n", encoding="utf-8")
+            assert _git(repo, "add", "ephemeral.txt").returncode == 0
+            (repo / "ephemeral.txt").unlink()  # Status is now AD
+
+            res = autosave.cmd_commit(repo, stage_all=True, now=NOW)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["committed"])
+            self.assertEqual(res["reason"], "nothing_to_commit")
+
+    def test_p2_3_extract_leading_home_does_not_steal_subcommand_arguments(self) -> None:
+        eh1, rest1 = autosave._extract_leading_home(["commit", "-m", "--home=test"])
+        self.assertIsNone(eh1)
+        self.assertEqual(rest1, ["commit", "-m", "--home=test"])
+
+        eh2, rest2 = autosave._extract_leading_home(["--home", "/tmp/x", "commit", "-m=--home=test"])
+        self.assertEqual(eh2, "/tmp/x")
+        self.assertEqual(rest2, ["commit", "-m=--home=test"])
+
+        # End-to-end commit with message containing --home=test
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_repo(Path(td) / "repo")
+            (repo / "a.txt").write_text("hello\n", encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = autosave.main(["commit", "--repo", str(repo), "-m=--home=test", "--json"])
+            self.assertEqual(rc, 0)
+            data = json.loads(out.getvalue())
+            self.assertEqual(data["message"], "--home=test")
+
+    def test_p2_4_broadened_dotenv_variants_are_blocked(self) -> None:
+        for variant in (".env", ".envrc", ".env.local", ".env-prod", ".env_secret", "sub/.env-staging", "sub/.env_dev"):
+            with self.subTest(variant=variant):
+                self.assertEqual(autosave.check_blocked_path(variant), "blocked_path:dotenv")
+
+    def test_p2_5_launchd_plist_rejects_symlink_and_writes_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            home = root / "home"
+            repo = _init_repo(root / "repo")
+            agents_dir = root / "LaunchAgents"
+            agents_dir.mkdir()
+            victim = root / "victim.txt"
+            victim.write_text("untouched\n", encoding="utf-8")
+            os.symlink(victim, agents_dir / f"{autosave.MAC_SCHEDULE_LABEL}.plist")
+
+            with self.assertRaises(autosave.AutosaveError):
+                autosave.cmd_on(
+                    home,
+                    repo_dir=repo,
+                    platform_name="darwin",
+                    launch_agents_dir=agents_dir,
+                    command_runner=lambda c: (0, "", ""),
+                )
+            self.assertEqual(victim.read_text(encoding="utf-8"), "untouched\n")
+
+
 if __name__ == "__main__":
     unittest.main()
