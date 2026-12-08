@@ -202,8 +202,14 @@ def _main(argv):
             print('오류: 자동 백업 도구(autosave)를 찾을 수 없습니다. ilson update 후 다시 시도하세요.', file=sys.stderr)
             return 1
         return subprocess.call([sys.executable, '-X', 'utf8', str(script), '--home', str(home)] + argv[1:])
+    if argv and argv[0] == 'wiki':
+        script = _resolve_helper('wiki_client.py')
+        if not script.is_file():
+            print('오류: 사내 위키 도구(wiki)를 찾을 수 없습니다. ilson update 후 다시 시도하세요.', file=sys.stderr)
+            return 1
+        return subprocess.call([sys.executable, '-X', 'utf8', str(script)] + argv[1:])
     if not argv or argv[0] not in ('learn', 'license', 'skill', 'report'):
-        print('사용법: ilson open [--local] | ilson cloud pair|sync|status | ilson admin status|stop | ilson doctor --install [--share] | ilson doctor --fix-permissions | ilson --version | ilson usage | ilson curator|diary [--on|--off|--status|--addendum] | ilson update [--rollback] | ilson report weekly | ilson learn ... | ilson skill share|list|get|withdraw | ilson license activate|status | ilson shield|instinct|eval|hooks ... | ilson autosave status|check|commit|snapshot|list|restore|on|off')
+        print('사용법: ilson open [--local] | ilson cloud pair|sync|status | ilson admin status|stop | ilson doctor --install [--share] | ilson doctor --fix-permissions | ilson --version | ilson usage | ilson curator|diary [--on|--off|--status|--addendum] | ilson update [--rollback] | ilson report weekly | ilson learn ... | ilson skill share|list|get|withdraw | ilson license activate|status | ilson shield|instinct|eval|hooks ... | ilson autosave status|check|commit|snapshot|list|restore|on|off | ilson wiki login|logout|whoami|spaces|search|read|write|mcp|mcp-install')
         return 0 if not argv or argv[0] in ('-h', '--help') else 2
     lib = Path(__file__).resolve().parent
     home = Path(os.environ.get('ILSON_COURSE_STATE', Path.home() / '.ilson-course'))

@@ -1421,6 +1421,7 @@ usage() {
   eval <validate|run|compare>                   스킬·하네스 pass@k/pass^k 자동 평가
   hooks [--status|--dry-run|--apply|--uninstall]  ECC 공용 Claude 훅 상태 확인·설치·제거 (기본 --status)
   autosave <status|check|commit|snapshot|list|restore|on|off>  안전 로컬 커밋·백그라운드 자동 백업(git push 안 함)
+  wiki <login|logout|whoami|spaces|search|read|write|mcp|mcp-install>  사내 위키 직원 CLI·MCP 서버(로컬 .md 저장 없음)
 EOF
 }
 
@@ -1434,7 +1435,7 @@ if [ "$cmd" = company ]; then
     exec python3 "$TEMPLATE/lib/company.py" --home "$ILSON_HOME" "$@"
 fi
 case "$cmd" in
-    doctor|guide|quickstart|curator|diary|help|--help|-h|'') ;;
+    doctor|guide|quickstart|curator|diary|wiki|help|--help|-h|'') ;;
     *) if [ -e "$ILSON_HOME/state/company.json" ] || [ -L "$ILSON_HOME/state/company.json" ]; then
            python3 "$TEMPLATE/lib/access_policy.py" --home "$ILSON_HOME" guard || exit 1
        fi ;;
@@ -1453,7 +1454,7 @@ fi
 # Help is always read-only, regardless of position or command implementation.
 case "$cmd" in help|--help|-h) usage; exit 0 ;; esac
 case "$cmd" in
-    shield|instinct|eval|hooks|autosave) ;;
+    shield|instinct|eval|hooks|autosave|wiki) ;;
     *)
         for argument in "$@"; do
             case "$argument" in --help|-h) usage; exit 0 ;; esac
@@ -1478,7 +1479,7 @@ fi
 case "$cmd:${1:-}" in
     setup:*|init:*|doctor:*|guide:*|quickstart:*|help:*|--help:*|-h:*|:*) ;;
     open:*|admin:start|admin:stop|admin:status|admin:|pause:*|telegram:status|telegram:approval-status|telegram:approval-stop|telegram:approval-disconnect|cloud:status) ;;
-    shield:*|instinct:*|eval:*|hooks:*|autosave:*) ;;
+    shield:*|instinct:*|eval:*|hooks:*|autosave:*|wiki:*) ;;
     update:--rollback|usage:|usage:stop) ;;
     *:--help|*:-h) ;;
     *) python3 "$TEMPLATE/lib/license.py" --home "$ILSON_HOME" check || exit 1 ;;
@@ -1575,6 +1576,13 @@ if [ "$cmd" = autosave ]; then
     [ -f "$autosave_lib" ] || die "자동 백업 도구가 없습니다. ilson update 후 다시 시도하세요."
     has python3 || die "Python이 없습니다 — ilson setup 을 실행하세요."
     exec python3 "$autosave_lib" --home "$ILSON_HOME" "$@"
+fi
+if [ "$cmd" = wiki ]; then
+    wiki_lib="$ILSON_HOME/lib/wiki_client.py"
+    [ -f "$wiki_lib" ] || wiki_lib="$TEMPLATE/lib/wiki_client.py"
+    [ -f "$wiki_lib" ] || die "사내 위키 도구가 없습니다. ilson update 후 다시 시도하세요."
+    has python3 || die "Python이 없습니다 — ilson setup 을 실행하세요."
+    exec python3 "$wiki_lib" "$@"
 fi
 if [ "$cmd" = shield ] || [ "$cmd" = instinct ] || [ "$cmd" = eval ] || [ "$cmd" = hooks ]; then
     ecc_dir="$SELF_DIR/tools/ecc-harness"

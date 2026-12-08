@@ -192,9 +192,20 @@ AUTOSAVE_FILES = {
 for _autosave in AUTOSAVE_FILES:
     KNOWN_HELPER_SHA256.setdefault(_autosave, set())
 
+# Exact origin/main (45bb4a6) bytes before enterprise wiki M2 CLI & MCP integration.
+KNOWN_HELPER_SHA256.setdefault('ilson.py', set()).add('390151248dff2910932a14932d305c39e29f55cfb2a00c412b5c4e020d1151a2')
+KNOWN_HELPER_SHA256.setdefault('install_payload.py', set()).add('1b83a4317da0ae528edce924ef290cb7e66f5c0deccacc9ef1663c3154ef9bfe')
+WIKI_FILES = {
+    'wiki_client.py',
+    'wiki_mcp.py',
+    'skills/ilson-wiki/SKILL.md',
+}
+for _wiki in WIKI_FILES:
+    KNOWN_HELPER_SHA256.setdefault(_wiki, set())
+
 ADMIN_FILES = {'web-admin-server.py', 'web-admin.py', 'runtime_gate.py', 'ilson_platform.py', 'replies_draft.py', 'access_policy.py', 'course_admin.py', 'approval_actions.py', 'approval_store.py', 'approval_dispatch.py', 'cloud_bridge.py', 'social/__init__.py', 'social/http.py', 'social/meta_publish.py'}
 WEB_FILES = {'web/course.js', 'web/usage-history.css', 'web/current/base.css', 'web/current/shell.css', 'web/usage-history.js', 'web/course.html', 'web/course.css'}
-ALLOWED_FILES = set(KNOWN_HELPER_SHA256) | ADMIN_FILES | WEB_FILES | ECC_HARNESS_FILES | AUTOSAVE_FILES | {'course_update.py'}
+ALLOWED_FILES = set(KNOWN_HELPER_SHA256) | ADMIN_FILES | WEB_FILES | ECC_HARNESS_FILES | AUTOSAVE_FILES | WIKI_FILES | {'course_update.py'}
 
 
 def digest(data):

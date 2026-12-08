@@ -23,11 +23,15 @@ def build_files():
         'web-admin-server.py', 'web-admin.py', 'course_admin.py', 'ilson_platform.py',
         'access_policy.py', 'approval_store.py', 'approval_dispatch.py', 'approval_actions.py',
         'runtime_gate.py', 'replies_draft.py', 'cloud_bridge.py', 'autosave.py',
+        'wiki_client.py', 'wiki_mcp.py',
         'social/__init__.py', 'social/http.py', 'social/meta_publish.py',
     ):
         files[name] = (root / 'template/lib' / name).read_text(encoding='utf-8')
     files['skills/ilson-autosave/SKILL.md'] = (
         root / 'template/claude/skills/ilson-autosave/SKILL.md'
+    ).read_text(encoding='utf-8')
+    files['skills/ilson-wiki/SKILL.md'] = (
+        root / 'template/claude/skills/ilson-wiki/SKILL.md'
     ).read_text(encoding='utf-8')
     for name in ('web/course.html', 'web/course.js', 'web/course.css', 'web/current/base.css', 'web/current/shell.css', 'web/usage-history.js', 'web/usage-history.css'):
         files[name] = (root / 'template' / name).read_text(encoding='utf-8')
