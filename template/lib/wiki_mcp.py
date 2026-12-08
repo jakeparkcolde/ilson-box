@@ -37,6 +37,8 @@ JSONRPC_METHOD_NOT_FOUND = -32601
 JSONRPC_INVALID_PARAMS = -32602
 JSONRPC_INTERNAL_ERROR = -32603
 
+MAX_MCP_LINE_BYTES = 4 * 1024 * 1024  # 4 MiB per JSON-RPC request line
+
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "wiki_whoami",
@@ -332,10 +334,15 @@ def run_stdio_server(
     in_stream: Optional[BinaryIO] = None,
     out_stream: Optional[BinaryIO] = None,
     client: Optional[wiki_client.WikiClient] = None,
+    profile: str = wiki_client.DEFAULT_PROFILE,
+    max_line_bytes: int = MAX_MCP_LINE_BYTES,
 ) -> int:
     """Run newline-delimited JSON-RPC 2.0 MCP server until EOF."""
     inp = in_stream if in_stream is not None else sys.stdin.buffer
     out = out_stream if out_stream is not None else sys.stdout.buffer
+    if client is None:
+        store = wiki_client.SessionStore(profile=profile)
+        client = wiki_client.WikiClient(store=store)
     server = WikiMcpServer(client=client)
 
     def _emit(payload: dict[str, Any]) -> None:
@@ -344,9 +351,18 @@ def run_stdio_server(
         out.flush()
 
     while True:
-        raw_line = inp.readline()
+        raw_line = inp.readline(max_line_bytes + 1)
         if not raw_line:
             break
+        if len(raw_line) > max_line_bytes:
+            # Drain remainder of oversized line in bounded chunks without buffering into RAM
+            if not raw_line.endswith(b"\n"):
+                while True:
+                    discard = inp.readline(65536)
+                    if not discard or discard.endswith(b"\n"):
+                        break
+            _emit(_jsonrpc_error(None, JSONRPC_INVALID_REQUEST, "Request exceeds maximum line size"))
+            continue
         stripped = raw_line.strip()
         if not stripped:
             continue
@@ -365,7 +381,11 @@ def run_stdio_server(
 
 
 def main() -> int:
-    return run_stdio_server()
+    profile = wiki_client.DEFAULT_PROFILE
+    argv = sys.argv[1:]
+    if len(argv) == 2 and argv[0] == "--profile":
+        profile = argv[1]
+    return run_stdio_server(profile=profile)
 
 
 if __name__ == "__main__":

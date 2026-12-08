@@ -241,6 +241,38 @@ class TestWikiMcpStdioServer(unittest.TestCase):
                     self.assertTrue(objs[3]["result"]["isError"])
                     self.assertIn("ilson wiki login", objs[3]["result"]["content"][0]["text"])
 
+    def test_oversized_mcp_request_line_returns_error_and_continues_loop(self) -> None:
+        backend = FakeSupabaseBackend()
+        with tempfile.TemporaryDirectory() as td:
+            store = wiki_client.SessionStore(session_file=Path(td) / "s.json")
+            store.save(_sample_session())
+            client = wiki_client.WikiClient(store=store, http_send=backend.send)
+
+            huge_line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping", "pad": "A" * 2048})
+            ok_line = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+            in_buf = io.BytesIO((huge_line + "\n" + ok_line + "\n").encode("utf-8"))
+            out_buf = io.BytesIO()
+            rc = wiki_mcp.run_stdio_server(
+                in_stream=in_buf,
+                out_stream=out_buf,
+                client=client,
+                max_line_bytes=256,
+            )
+            self.assertEqual(rc, 0)
+            objs = [json.loads(ln) for ln in out_buf.getvalue().decode("utf-8").splitlines()]
+            self.assertEqual(len(objs), 2)
+            self.assertEqual(objs[0]["error"]["code"], wiki_mcp.JSONRPC_INVALID_REQUEST)
+            self.assertEqual(objs[1]["id"], 2)
+            self.assertEqual(objs[1]["result"], {})
+
+    def test_cli_profile_forwards_to_mcp_delegate(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(wiki_mcp, "run_stdio_server", return_value=0) as mocked:
+            rc = wiki_client.main(["--profile", "corp-dev", "mcp"])
+        self.assertEqual(rc, 0)
+        mocked.assert_called_once_with(profile="corp-dev")
+
 
 if __name__ == "__main__":
     unittest.main()

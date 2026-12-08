@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import base64
 import errno
+import gzip
 import hashlib
 import hmac
 import html
@@ -54,6 +55,12 @@ DEFAULT_LOGIN_TIMEOUT = 180
 MAX_LOGIN_TIMEOUT = 600
 HTTP_TIMEOUT_SEC = 30.0
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_SESSION_BYTES = 256 * 1024
+MAX_MACOS_SECURITY_LINE_BYTES = 3900
+MAX_DOC_KEY_CHARS = 200
+MAX_TITLE_CHARS = 140
+MAX_CONTENT_MD_CHARS = 65536
+MAX_DOC_GROUP_CHARS = 48
 JWT_REFRESH_LEEWAY_SEC = 60.0
 MCP_SERVER_NAME = "ilson-wiki"
 
@@ -113,6 +120,8 @@ def validate_base_url(raw: str, *, allow_localhost_http: bool = True) -> str:
         raise WikiClientError("올바른 호스트가 포함된 URL이 필요합니다.")
     if parsed.username is not None or parsed.password is not None:
         raise WikiClientError("URL에 계정 정보(username/password)를 포함할 수 없습니다.")
+    if parsed.query or parsed.fragment:
+        raise WikiClientError("기본 URL에는 쿼리 문자열이나 프래그먼트를 포함할 수 없습니다.")
     try:
         _ = parsed.port
     except ValueError as exc:
@@ -162,8 +171,14 @@ def _clean_single_line(raw: str, *, field_name: str, max_len: int = 240) -> str:
     return cleaned
 
 
-def decode_jwt_exp(token: str) -> Optional[float]:
-    """Extract numeric `exp` claim from a JWT payload without verifying signature."""
+def _validate_uuid(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str) or not _UUID_RE.match(value.strip()):
+        raise WikiAuthError(f"세션의 {field_name} 형식이 올바르지 않습니다. `ilson wiki login` 으로 다시 로그인해 주세요.")
+    return value.strip().lower()
+
+
+def decode_jwt_payload(token: str) -> Optional[dict[str, Any]]:
+    """Decode JWT payload JSON without verifying signature."""
     if not isinstance(token, str):
         return None
     parts = token.split(".")
@@ -176,11 +191,28 @@ def decode_jwt_exp(token: str) -> Optional[float]:
         obj = json.loads(raw.decode("utf-8"))
     except Exception:
         return None
-    if not isinstance(obj, dict):
+    return obj if isinstance(obj, dict) else None
+
+
+def decode_jwt_exp(token: str) -> Optional[float]:
+    """Extract numeric `exp` claim from a JWT payload without verifying signature."""
+    obj = decode_jwt_payload(token)
+    if obj is None:
         return None
     exp = obj.get("exp")
     if isinstance(exp, (int, float)) and not isinstance(exp, bool):
         return float(exp)
+    return None
+
+
+def decode_jwt_sub(token: str) -> Optional[str]:
+    """Extract `sub` claim from a JWT payload without verifying signature."""
+    obj = decode_jwt_payload(token)
+    if obj is None:
+        return None
+    sub = obj.get("sub")
+    if isinstance(sub, str) and sub.strip():
+        return sub.strip()
     return None
 
 
@@ -301,22 +333,43 @@ def _read_restricted_bytes(path: Path) -> Optional[bytes]:
 
 
 def encode_session_blob(session: dict[str, Any]) -> str:
-    """Encode session dict as pure-ASCII base64url JSON (avoids macOS security hex quirks)."""
+    """Encode session dict as pure-ASCII gzipped base64url JSON (stays under macOS security -i 4 KiB line limit)."""
     raw = json.dumps(session, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii")
+    compressed = gzip.compress(raw, compresslevel=9, mtime=0)
+    return "gz:" + base64.urlsafe_b64encode(compressed).decode("ascii")
 
 
 def decode_session_blob(blob: str) -> dict[str, Any]:
-    """Decode base64url JSON (also tolerates hex-encoded macOS keychain output or raw JSON)."""
+    """Decode gz:<b64url>, legacy <b64url>, hex-encoded macOS keychain output, or raw JSON."""
     text = (blob or "").strip()
     if not text:
         raise WikiClientError("세션 데이터가 비어 있습니다.")
     # Raw JSON fallback (e.g. direct JSON file)
     if text.startswith("{"):
-        obj = json.loads(text)
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise WikiClientError("세션 JSON 형식이 올바르지 않습니다.") from exc
         if isinstance(obj, dict):
             return obj
         raise WikiClientError("세션 JSON 형식이 올바르지 않습니다.")
+    # Gzip-compressed base64url format (gz:<b64url>)
+    if text.startswith("gz:"):
+        b64_part = text[3:].strip()
+        pad = "=" * ((4 - len(b64_part) % 4) % 4)
+        try:
+            gz_bytes = base64.urlsafe_b64decode((b64_part + pad).encode("ascii"))
+            raw = gzip.decompress(gz_bytes)
+            if len(raw) > MAX_SESSION_BYTES:
+                raise WikiClientError("세션 데이터 크기가 허용 한도를 초과했습니다.")
+            obj = json.loads(raw.decode("utf-8"))
+        except WikiClientError:
+            raise
+        except Exception as exc:
+            raise WikiClientError("저장된 세션 데이터를 해석할 수 없습니다. 다시 로그인해 주세요.") from exc
+        if not isinstance(obj, dict):
+            raise WikiClientError("세션 데이터 형식이 올바르지 않습니다.")
+        return obj
     # macOS `security` sometimes returns hex-encoded UTF-8 if stored externally
     if len(text) % 2 == 0 and _HEX_RE.match(text):
         try:
@@ -351,6 +404,8 @@ class SessionStore:
         service: str = KEYCHAIN_SERVICE,
     ) -> None:
         self.profile = validate_profile_name(profile)
+        if not isinstance(service, str) or not _PROFILE_RE.match(service):
+            raise WikiClientError("키체인 서비스 이름은 영문·숫자·._- 조합(1~64자)이어야 합니다.")
         self.service = service
         self._runner = runner or subprocess.run
         env_file = os.environ.get("ILSON_WIKI_SESSION_FILE", "").strip()
@@ -459,7 +514,10 @@ class SessionStore:
     def _save_macos_keychain(self, session: dict[str, Any]) -> bool:
         encoded = encode_session_blob(session)
         # Interactive stdin mode keeps the secret completely out of process argv / `ps`.
+        # Guard against macOS `/usr/bin/security -i` 4096-byte interactive line splitting.
         stdin_cmd = f'add-generic-password -U -s "{self.service}" -a "{self.profile}" -w "{encoded}"\n'
+        if len(stdin_cmd.encode("utf-8")) >= MAX_MACOS_SECURITY_LINE_BYTES:
+            return False
         try:
             proc = self._runner(
                 ["/usr/bin/security", "-i"],
@@ -502,7 +560,11 @@ class SessionStore:
         out = (proc.stdout or "").strip()
         if not out:
             return None
-        return decode_session_blob(out)
+        try:
+            return decode_session_blob(out)
+        except WikiClientError:
+            print("경고: macOS 키체인 세션 데이터가 손상되어 읽을 수 없습니다. 다시 로그인해 주세요.", file=sys.stderr)
+            return None
 
     def _delete_macos_keychain(self) -> None:
         try:
@@ -574,7 +636,11 @@ class SessionStore:
         raw = _read_restricted_bytes(self.dpapi_file_path())
         if raw is None:
             return None
-        b64_blob = raw.decode("ascii", errors="strict").strip()
+        try:
+            b64_blob = raw.decode("ascii", errors="strict").strip()
+        except UnicodeDecodeError:
+            print("경고: Windows DPAPI 세션 파일이 손상되어 읽을 수 없습니다. 다시 로그인해 주세요.", file=sys.stderr)
+            return None
         if not b64_blob:
             return None
         try:
@@ -598,10 +664,24 @@ class SessionStore:
         out = (proc.stdout or "").strip()
         if proc.returncode != 0 or not out:
             return None
-        return decode_session_blob(out)
+        try:
+            return decode_session_blob(out)
+        except WikiClientError:
+            print("경고: Windows DPAPI 세션 데이터가 손상되어 읽을 수 없습니다. 다시 로그인해 주세요.", file=sys.stderr)
+            return None
 
 
 # ── HTTP Transport ────────────────────────────────────────────────────────────
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler so JWT/apikey/PKCE verifier never leak across redirects."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: Any, headers: Any, newurl: str) -> Any:
+        raise WikiClientError(f"보안 정책상 HTTP 리다이렉트(HTTP {code})를 따라가지 않습니다.")
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
 
 
 def default_http_send(
@@ -613,13 +693,19 @@ def default_http_send(
 ) -> tuple[int, bytes]:
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 200))
+            if 300 <= status < 400:
+                raise WikiClientError(f"보안 정책상 HTTP 리다이렉트(HTTP {status})를 따라가지 않습니다.")
             data = resp.read(MAX_RESPONSE_BYTES + 1)
             if len(data) > MAX_RESPONSE_BYTES:
                 raise WikiClientError("서버 응답 크기가 허용 한도를 초과했습니다.")
             return status, data
+    except WikiClientError:
+        raise
     except urllib.error.HTTPError as exc:
+        if 300 <= int(exc.code) < 400:
+            raise WikiClientError(f"보안 정책상 HTTP 리다이렉트(HTTP {int(exc.code)})를 따라가지 않습니다.") from None
         try:
             err_body = exc.read(MAX_RESPONSE_BYTES)
         except Exception:
@@ -851,8 +937,11 @@ def exchange_cli_auth_code(
     missing = [k for k in required if not session.get(k)]
     if missing:
         raise WikiAuthError(f"서버 세션 응답에 필수 필드가 누락되었습니다: {', '.join(missing)}")
-    # Validate supabase_url strictly (HTTPS or localhost HTTP for tests)
+    # Validate supabase_url and UUID identifiers strictly
     session["supabase_url"] = validate_base_url(str(session["supabase_url"]))
+    session["company_id"] = _validate_uuid(session.get("company_id"), field_name="company_id")
+    if session.get("user_id") is not None and str(session.get("user_id")).strip():
+        session["user_id"] = _validate_uuid(session.get("user_id"), field_name="user_id")
     return session
 
 
@@ -965,7 +1054,17 @@ class WikiClient:
                     "저장된 로그인 세션이 손상되었습니다. `ilson wiki login` 으로 다시 로그인해 주세요."
                 )
         session["supabase_url"] = validate_base_url(str(session["supabase_url"]))
+        session["company_id"] = _validate_uuid(session.get("company_id"), field_name="company_id")
+        if session.get("user_id") is not None and str(session.get("user_id")).strip():
+            session["user_id"] = _validate_uuid(session.get("user_id"), field_name="user_id")
         return session
+
+    @staticmethod
+    def _resolve_actor_uid(session: dict[str, Any]) -> str:
+        raw_uid = session.get("user_id")
+        if raw_uid is None or not str(raw_uid).strip():
+            raw_uid = decode_jwt_sub(str(session.get("access_token") or ""))
+        return _validate_uuid(raw_uid, field_name="user_id")
 
     def _refresh_session(self, session: dict[str, Any]) -> dict[str, Any]:
         refresh_token = str(session.get("refresh_token") or "").strip()
@@ -1135,6 +1234,12 @@ class WikiClient:
             if is_active is False or disabled_at or member_status in ("disabled", "revoked", "inactive"):
                 raise WikiAuthError(
                     "계정이 비활성화되었거나 위키 접근 권한이 해제되었습니다. 회사 관리자에게 문의하세요."
+                )
+            effective_role = str(profile_row.get("role") or role).lower()
+            allowed_tabs = profile_row.get("allowed_tabs")
+            if effective_role == "staff" and isinstance(allowed_tabs, list) and "wiki" not in allowed_tabs:
+                raise WikiAuthError(
+                    "현재 계정에는 사내 위키(wiki) 접근 권한이 부여되어 있지 않습니다. 회사 관리자에게 문의하세요."
                 )
         elif role == "staff" and user_id:
             raise WikiAuthError(
@@ -1320,13 +1425,18 @@ class WikiClient:
         body: str,
         channel: str = "cli",
     ) -> dict[str, Any]:
-        clean_key = _clean_single_line(doc_key, field_name="문서 키", max_len=320)
+        clean_key = _clean_single_line(doc_key, field_name="문서 키", max_len=MAX_DOC_KEY_CHARS)
+        if ".." in clean_key:
+            raise WikiClientError("문서 키에는 '..' 경로 이동 문자열을 포함할 수 없습니다.")
         clean_space = _clean_single_line(space, field_name="공간 슬러그", max_len=120)
-        clean_title = _clean_single_line(title, field_name="문서 제목", max_len=300)
+        clean_title = _clean_single_line(title, field_name="문서 제목", max_len=MAX_TITLE_CHARS)
         if not isinstance(body, str):
             raise WikiClientError("문서 본문은 문자열이어야 합니다.")
+        if len(body) > MAX_CONTENT_MD_CHARS:
+            raise WikiClientError(f"문서 본문은 최대 {MAX_CONTENT_MD_CHARS}자까지 허용됩니다.")
 
         session = self._require_session()
+        actor_uid = self._resolve_actor_uid(session)
         spaces = self.list_spaces()
         target_space = next((s for s in spaces if str(s.get("slug")) == clean_space), None)
         if not target_space or not target_space.get("id"):
@@ -1366,7 +1476,7 @@ class WikiClient:
                     "content_md": body,
                     "excerpt": excerpt,
                     "space_id": space_id,
-                    "source": "web",
+                    "updated_by": actor_uid,
                 },
                 extra_headers={"Prefer": "return=representation"},
             )
@@ -1395,14 +1505,16 @@ class WikiClient:
                     "company_id": str(session["company_id"]),
                     "space_id": space_id,
                     "doc_key": clean_key,
-                    "section": clean_space,
-                    "doc_group": clean_space,
+                    "section": "general",
+                    "doc_group": clean_space[:MAX_DOC_GROUP_CHARS],
                     "title": clean_title,
                     "excerpt": excerpt,
                     "content_md": body,
                     "visibility": "space",
                     "source": "web",
                     "min_level": 1,
+                    "created_by": actor_uid,
+                    "updated_by": actor_uid,
                 },
                 extra_headers={"Prefer": "return=representation"},
             )
@@ -1581,7 +1693,13 @@ def upsert_codex_mcp_config(
 ) -> dict[str, Any]:
     path = Path(path).expanduser()
     _assert_safe_file_path(path)
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    if path.exists():
+        try:
+            existing = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise WikiClientError(f"기존 Codex 설정을 읽을 수 없습니다 ({path}): {exc}") from exc
+    else:
+        existing = ""
     merged, existed = merge_codex_toml(existing, entry)
 
     if not dry_run:
@@ -1777,13 +1895,13 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run_mcp_delegate() -> int:
+def _run_mcp_delegate(*, profile: str = DEFAULT_PROFILE) -> int:
     lib_dir = str(Path(__file__).resolve().parent)
     if lib_dir not in sys.path:
         sys.path.insert(0, lib_dir)
     import wiki_mcp  # type: ignore[import-not-found]
 
-    return int(wiki_mcp.run_stdio_server())
+    return int(wiki_mcp.run_stdio_server(profile=profile))
 
 
 def main(
@@ -1799,7 +1917,7 @@ def main(
         return 0
 
     if args.command == "mcp":
-        return _run_mcp_delegate()
+        return _run_mcp_delegate(profile=args.profile)
 
     try:
         session_store = store or SessionStore(profile=args.profile)
@@ -1903,9 +2021,15 @@ def main(
                 body_path = Path(args.body_file).expanduser()
                 if not body_path.is_file():
                     raise WikiClientError(f"파일을 찾을 수 없습니다: {body_path}")
-                body_text = body_path.read_text(encoding="utf-8")
+                try:
+                    with body_path.open("r", encoding="utf-8") as fh:
+                        body_text = fh.read(MAX_CONTENT_MD_CHARS + 1)
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise WikiClientError(f"본문 파일을 읽을 수 없습니다 ({body_path}): {exc}") from exc
             else:
-                body_text = sys.stdin.read()
+                body_text = sys.stdin.read(MAX_CONTENT_MD_CHARS + 1)
+            if len(body_text) > MAX_CONTENT_MD_CHARS:
+                raise WikiClientError(f"문서 본문은 최대 {MAX_CONTENT_MD_CHARS}자까지 허용됩니다.")
             res = client.write(
                 args.doc_key,
                 space=args.space,

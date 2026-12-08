@@ -235,14 +235,44 @@ class FakeSupabaseBackend:
                 existing = self.docs.get(want_key)
                 if not existing:
                     return 200, json.dumps([]).encode()
-                existing.update(payload or {})
+                # Enforce real Postgres CHECK constraints + app.wiki_document_guard()
+                auth_hdr = headers.get("Authorization", "")
+                actor_uid = wiki_client.decode_jwt_sub(auth_hdr.split(" ", 1)[1]) if " " in auth_hdr else None
+                body_map = payload or {}
+                if body_map.get("updated_by") != actor_uid:
+                    return 403, json.dumps({"code": "42501", "message": "updated_by must match auth.uid()"}).encode()
+                if "source" in body_map and body_map["source"] != existing.get("source"):
+                    return 403, json.dumps({"code": "42501", "message": "staff cannot mutate source"}).encode()
+                if "title" in body_map and not (1 <= len(str(body_map["title"])) <= 140):
+                    return 400, json.dumps({"code": "23514", "message": "title length check failed"}).encode()
+                if "content_md" in body_map and len(str(body_map["content_md"])) > 65536:
+                    return 400, json.dumps({"code": "23514", "message": "content_md length check failed"}).encode()
+                existing.update(body_map)
                 return 200, json.dumps([existing]).encode()
 
             if method == "POST":
                 sp_id = (payload or {}).get("space_id")
                 if sp_id in self.deny_write_spaces:
                     return 403, json.dumps({"code": "42501", "message": "new row violates row-level security"}).encode()
-                new_doc = dict(payload or {})
+                # Enforce real Postgres CHECK constraints + app.wiki_document_guard()
+                auth_hdr = headers.get("Authorization", "")
+                actor_uid = wiki_client.decode_jwt_sub(auth_hdr.split(" ", 1)[1]) if " " in auth_hdr else None
+                body_map = payload or {}
+                valid_sections = {"hot", "projects", "decisions", "learning", "archive", "general"}
+                if body_map.get("section") not in valid_sections:
+                    return 400, json.dumps({"code": "23514", "message": "invalid section check constraint"}).encode()
+                if len(str(body_map.get("doc_group") or "")) > 48:
+                    return 400, json.dumps({"code": "23514", "message": "doc_group length > 48"}).encode()
+                dk = str(body_map.get("doc_key") or "")
+                if not (1 <= len(dk) <= 200) or ".." in dk:
+                    return 400, json.dumps({"code": "23514", "message": "invalid doc_key"}).encode()
+                if not (1 <= len(str(body_map.get("title") or "")) <= 140):
+                    return 400, json.dumps({"code": "23514", "message": "invalid title length"}).encode()
+                if len(str(body_map.get("content_md") or "")) > 65536:
+                    return 400, json.dumps({"code": "23514", "message": "content_md > 65536"}).encode()
+                if body_map.get("created_by") != actor_uid or body_map.get("updated_by") != actor_uid:
+                    return 403, json.dumps({"code": "42501", "message": "created_by/updated_by must match auth.uid()"}).encode()
+                new_doc = dict(body_map)
                 new_doc["id"] = "77777777-7777-4777-8777-777777777777"
                 self.docs[new_doc["doc_key"]] = new_doc
                 return 201, json.dumps([new_doc]).encode()
@@ -267,6 +297,8 @@ class TestPkceAndLoopbackLogin(unittest.TestCase):
             "https://user:pw" + "@" + "ilson.work",
             "https://ilson.work/a b",
             "https://ilson.work/a\"b",
+            "https://ilson.work/?q=1",
+            "https://ilson.work/#frag",
         ):
             with self.subTest(bad=bad):
                 with self.assertRaises(wiki_client.WikiClientError):
@@ -823,6 +855,263 @@ class TestShellAndCourseCliRouting(unittest.TestCase):
         )
         self.assertEqual(r_usage.returncode, 0, r_usage.stderr)
         self.assertIn("ilson wiki", r_usage.stdout)
+
+
+class TestSchemaAndSecurityHardening(unittest.TestCase):
+    def test_write_post_and_patch_enforce_real_db_schema_and_guard_trigger(self) -> None:
+        backend = FakeSupabaseBackend()
+        long_slug = "engineering-" + "x" * 50  # 62 chars -> must truncate doc_group <= 48
+        backend.spaces.append(
+            {
+                "id": "88888888-8888-4888-8888-888888888888",
+                "company_id": COMPANY_ID,
+                "slug": long_slug,
+                "name": "긴 슬러그 공간",
+                "min_level": 1,
+                "allowed_departments": [],
+                "default_staff_access": "write",
+                "sort_order": 3,
+            }
+        )
+        # Seed a vault_sync document so we can prove PATCH does NOT mutate `source`
+        backend.docs["engineering/synced.md"] = {
+            "id": "99999999-9999-4999-8999-999999999999",
+            "company_id": COMPANY_ID,
+            "space_id": SPACE_ENG_ID,
+            "doc_key": "engineering/synced.md",
+            "title": "동기화 문서",
+            "content_md": "원본",
+            "source": "vault_sync",
+            "visibility": "space",
+            "min_level": 1,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            # Session omits user_id -> must fall back to JWT `sub` claim cleanly!
+            sess = _sample_session()
+            sess.pop("user_id", None)
+            store = wiki_client.SessionStore(session_file=Path(td) / "s.json")
+            store.save(sess)
+            client = wiki_client.WikiClient(store=store, http_send=backend.send)
+
+            # POST: section == "general", doc_group <= 48, created_by/updated_by == USER_ID
+            res_create = client.write(
+                "long/doc.md",
+                space=long_slug,
+                title="긴 공간 문서",
+                body="# 본문",
+            )
+            self.assertEqual(res_create["action"], "created")
+            post_reqs = [r for r in backend.requests if r["method"] == "POST" and "/rest/v1/wiki_document" in r["url"]]
+            self.assertEqual(len(post_reqs), 1)
+            p_body = post_reqs[0]["payload"]
+            self.assertEqual(p_body["section"], "general")
+            self.assertEqual(p_body["doc_group"], long_slug[:48])
+            self.assertLessEqual(len(p_body["doc_group"]), 48)
+            self.assertEqual(p_body["created_by"], USER_ID)
+            self.assertEqual(p_body["updated_by"], USER_ID)
+
+            # PATCH on vault_sync doc: omits `source`, sends `updated_by` == USER_ID, preserves `vault_sync`
+            res_patch = client.write(
+                "engineering/synced.md",
+                space="engineering",
+                title="동기화 문서 수정",
+                body="수정본",
+            )
+            self.assertEqual(res_patch["action"], "updated")
+            patch_reqs = [r for r in backend.requests if r["method"] == "PATCH" and "/rest/v1/wiki_document" in r["url"]]
+            self.assertEqual(len(patch_reqs), 1)
+            self.assertNotIn("source", patch_reqs[0]["payload"])
+            self.assertEqual(patch_reqs[0]["payload"]["updated_by"], USER_ID)
+            self.assertEqual(backend.docs["engineering/synced.md"]["source"], "vault_sync")
+
+    def test_write_bounds_and_cli_bounded_file_and_stdin_reads(self) -> None:
+        backend = FakeSupabaseBackend()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = wiki_client.SessionStore(session_file=root / "s.json")
+            store.save(_sample_session())
+            client = wiki_client.WikiClient(store=store, http_send=backend.send)
+
+            # doc_key > 200, doc_key containing '..', title > 140, body > 65536
+            with self.assertRaises(wiki_client.WikiClientError):
+                client.write("a" * 201, space="engineering", title="t", body="b")
+            with self.assertRaises(wiki_client.WikiClientError):
+                client.write("engineering/../secret.md", space="engineering", title="t", body="b")
+            with self.assertRaises(wiki_client.WikiClientError):
+                client.write("engineering/ok.md", space="engineering", title="t" * 141, body="b")
+            with self.assertRaises(wiki_client.WikiClientError):
+                client.write("engineering/ok.md", space="engineering", title="ok", body="x" * 65537)
+
+            # CLI --file oversized body rejected before hitting network
+            big_file = root / "huge.txt"
+            big_file.write_text("z" * 70000, encoding="utf-8")
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc = wiki_client.main(
+                    ["write", "engineering/big.md", "--space", "engineering", "--title", "큰 문서", "--file", str(big_file)],
+                    store=store,
+                    http_send=backend.send,
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("65536", err_buf.getvalue())
+            self.assertEqual(backend.requests, [])
+
+            # CLI --stdin oversized body rejected before hitting network
+            err_buf2 = io.StringIO()
+            with mock.patch.object(sys, "stdin", io.StringIO("y" * 70000)):
+                with contextlib.redirect_stderr(err_buf2):
+                    rc2 = wiki_client.main(
+                        ["write", "engineering/big2.md", "--space", "engineering", "--title", "큰 문서", "--stdin"],
+                        store=store,
+                        http_send=backend.send,
+                    )
+            self.assertEqual(rc2, 1)
+            self.assertIn("65536", err_buf2.getvalue())
+            self.assertEqual(backend.requests, [])
+
+    def test_http_3xx_redirect_is_blocked_without_leaking_credentials(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        leak_hits: list[str] = []
+
+        class TargetHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_GET(self):  # noqa: N802
+                leak_hits.append(self.headers.get("Authorization", ""))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"leaked")
+
+        target_srv = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        target_port = target_srv.server_address[1]
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_GET(self):  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target_port}/steal")
+                self.end_headers()
+
+        redir_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redir_port = redir_srv.server_address[1]
+
+        t1 = threading.Thread(target=target_srv.serve_forever, daemon=True)
+        t2 = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            with self.assertRaises(wiki_client.WikiClientError) as ctx:
+                wiki_client.default_http_send(
+                    "GET",
+                    f"http://127.0.0.1:{redir_port}/start",
+                    {"Authorization": "Bearer synthetic-secret"},
+                    None,
+                    5.0,
+                )
+            self.assertIn("리다이렉트", str(ctx.exception))
+            self.assertEqual(leak_hits, [])
+        finally:
+            redir_srv.shutdown()
+            redir_srv.server_close()
+            target_srv.shutdown()
+            target_srv.server_close()
+
+    def test_macos_keychain_gzip_roundtrip_3900_byte_guard_and_corruption_handling(self) -> None:
+        sess = _sample_session()
+        blob = wiki_client.encode_session_blob(sess)
+        self.assertTrue(blob.startswith("gz:"))
+        self.assertTrue(blob.isascii())
+        self.assertEqual(wiki_client.decode_session_blob(blob), sess)
+
+        # Backward compatibility: legacy uncompressed base64url still decodes
+        legacy_b64 = base64.urlsafe_b64encode(
+            json.dumps(sess, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii")
+        self.assertEqual(wiki_client.decode_session_blob(legacy_b64), sess)
+
+        # >3900 byte stdin command must NOT call `security -i` and must safely fall back to 0600 file
+        invoked = []
+
+        def guard_runner(argv, **kwargs):
+            invoked.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        huge_sess = _sample_session()
+        # High-entropy incompressible padding so compressed base64url exceeds 3900 bytes
+        huge_sess["extra_blob"] = os.urandom(3500).hex()
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": td}, clear=False):
+                os.environ.pop("ILSON_WIKI_SESSION_FILE", None)
+                err = io.StringIO()
+                store = wiki_client.SessionStore(platform_name="darwin", runner=guard_runner)
+                with contextlib.redirect_stderr(err):
+                    backend_used = store.save(huge_sess)
+                self.assertEqual(backend_used, "file-fallback")
+                self.assertEqual(invoked, [])  # security -i was NEVER invoked!
+                self.assertEqual(store.load(), huge_sess)
+
+        # Corrupted macOS keychain entry returns None gracefully without crashing
+        def corrupt_runner(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, stdout="gz:!!!not-valid-base64!!!\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": td}, clear=False):
+                os.environ.pop("ILSON_WIKI_SESSION_FILE", None)
+                err2 = io.StringIO()
+                store2 = wiki_client.SessionStore(platform_name="darwin", runner=corrupt_runner)
+                with contextlib.redirect_stderr(err2):
+                    loaded = store2.load()
+                self.assertIsNone(loaded)
+                self.assertIn("손상", err2.getvalue())
+
+    def test_whoami_allowed_tabs_and_uuid_and_service_and_dpapi_and_codex_hardening(self) -> None:
+        backend = FakeSupabaseBackend()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = wiki_client.SessionStore(session_file=root / "s.json")
+            store.save(_sample_session())
+            client = wiki_client.WikiClient(store=store, http_send=backend.send)
+
+            # P2-1: staff without "wiki" in allowed_tabs is denied
+            backend.profile["allowed_tabs"] = ["approvals", "reports"]
+            with self.assertRaises(wiki_client.WikiAuthError) as ctx:
+                client.whoami()
+            self.assertIn("wiki", str(ctx.exception))
+
+            backend.profile["allowed_tabs"] = ["approvals", "wiki"]
+            self.assertTrue(client.whoami()["ok"])
+
+            # P2-2: invalid UUID in session rejected
+            bad_sess = _sample_session()
+            bad_sess["company_id"] = "not-a-uuid"
+            store.save(bad_sess)
+            with self.assertRaises(wiki_client.WikiAuthError):
+                client.list_spaces()
+
+            # P2-2: invalid service name rejected to prevent security -i quote injection
+            with self.assertRaises(wiki_client.WikiClientError):
+                wiki_client.SessionStore(service='bad"service\nadd')
+
+            # P2-3: corrupted non-ASCII Windows DPAPI file handled gracefully
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(root)}, clear=False):
+                os.environ.pop("ILSON_WIKI_SESSION_FILE", None)
+                dpapi_store = wiki_client.SessionStore(platform_name="win32")
+                dpapi_path = dpapi_store.dpapi_file_path()
+                dpapi_path.parent.mkdir(parents=True, exist_ok=True)
+                dpapi_path.write_bytes(b"\xff\xfe\xfdcorrupt")
+                err_win = io.StringIO()
+                with contextlib.redirect_stderr(err_win):
+                    self.assertIsNone(dpapi_store.load())
+
+            # P2-3: corrupted UTF-8 Codex config.toml wrapped in WikiClientError
+            bad_toml = root / "config.toml"
+            bad_toml.write_bytes(b"\xff\xfeinvalid-utf8")
+            with self.assertRaises(wiki_client.WikiClientError):
+                wiki_client.upsert_codex_mcp_config(bad_toml, wiki_client.build_mcp_server_entry())
 
 
 if __name__ == "__main__":
