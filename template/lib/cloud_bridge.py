@@ -40,6 +40,7 @@ import secrets
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -729,6 +730,111 @@ def build_safe_linked_accounts(
     return safe_list
 
 
+def _read_workspace_linked_accounts(
+    home_path: Path,
+    *,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Read ONLY non-secret account metadata from local .workspace/workspace.db."""
+    current = _coerce_utc(now)
+    db_path = home_path / ".workspace" / "workspace.db"
+    if not db_path.is_file():
+        return []
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "accounts" not in tables:
+            return []
+
+        registry_expires: dict[str, str] = {}
+        if "account_registry" in tables:
+            try:
+                for reg_row in conn.execute("SELECT key, data FROM account_registry").fetchall():
+                    rkey = str(reg_row["key"] or "").strip().lower()
+                    raw_data = reg_row["data"]
+                    if not rkey or not raw_data:
+                        continue
+                    try:
+                        parsed = json.loads(raw_data)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(parsed, dict) and parsed.get("expires_at"):
+                        registry_expires[rkey] = str(parsed["expires_at"]).strip()
+            except sqlite3.Error:
+                pass
+
+        rows = conn.execute(
+            "SELECT platform, username, status FROM accounts ORDER BY platform, username"
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    safe_list: list[dict[str, Any]] = []
+    for row in rows:
+        platform = str(row["platform"] or "").strip().lower()
+        username = str(row["username"] or "").strip().lstrip("@")
+        status = str(row["status"] or "").strip().lower()
+        if not platform or not username or status == "disconnected":
+            continue
+        expires_str = registry_expires.get(f"{platform}:{username.lower()}", "")
+        expires_dt = _parse_iso_datetime(expires_str) if expires_str else None
+        if status != "connected":
+            state = "expired"
+        elif expires_str and (expires_dt is None or expires_dt <= current):
+            state = "expired"
+        elif expires_dt is not None and (expires_dt - current).total_seconds() <= 7 * 86400:
+            state = "stale"
+        else:
+            state = "ok"
+        entry: dict[str, Any] = {
+            "platform": platform,
+            "username": username,
+            "state": state,
+            "expires_at": expires_str or None,
+        }
+        assert set(entry.keys()) == SAFE_LINKED_ACCOUNT_KEYS
+        safe_list.append(entry)
+    return safe_list
+
+
+def collect_all_linked_accounts(
+    home: Path | str,
+    *,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Merge social-tokens.json and local .workspace/workspace.db accounts (non-secret keys only)."""
+    home_path = Path(home)
+    current = _coerce_utc(now)
+    vault_data = _read_private_json(_token_vault_path(home_path), default={"accounts": {}})
+    primary = build_safe_linked_accounts(vault_data, now=current)
+    secondary = _read_workspace_linked_accounts(home_path, now=current)
+
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in primary + secondary:
+        key = (
+            str(item.get("platform") or "").strip().lower(),
+            str(item.get("username") or "").strip().lstrip("@").lower(),
+        )
+        if not key[0] or not key[1] or key in seen:
+            continue
+        seen.add(key)
+        assert set(item.keys()) == SAFE_LINKED_ACCOUNT_KEYS
+        merged.append(item)
+    return merged
+
+
 def send_heartbeat(
     home: Path | str,
     cfg: dict[str, Any],
@@ -741,9 +847,7 @@ def send_heartbeat(
     """Send runner heartbeat using ONLY the 3 DB-allowlisted beat columns."""
     home_path = Path(home)
     current = _coerce_utc(now)
-    vault_path = _token_vault_path(home_path)
-    vault_data = _read_private_json(vault_path, default={"accounts": {}})
-    safe_accounts = build_safe_linked_accounts(vault_data, now=current)
+    safe_accounts = collect_all_linked_accounts(home_path, now=current)
 
     payload: dict[str, Any] = {
         "last_beat_at": _iso_utc(current),
@@ -4141,7 +4245,7 @@ def get_status(home: Path | str, *, now: datetime | None = None) -> dict[str, An
         "runner_id": cfg.get("runner_id") if paired else None,
         "paired_at": cfg.get("paired_at") if paired else None,
         "supabase_url": cfg.get("supabase_url") if paired else None,
-        "linked_accounts": build_safe_linked_accounts(vault, now=now),
+        "linked_accounts": collect_all_linked_accounts(home_path, now=now),
         "published_count": len(published_map) if isinstance(published_map, dict) else 0,
         "wiki_schedule": wiki_schedule,
     }
