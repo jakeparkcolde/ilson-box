@@ -102,6 +102,33 @@ class MacFirstLaunchTests(unittest.TestCase):
         self.assertEqual(profile.read_bytes(), first)
         self.assertFalse((self.home / ".zshenv").exists())
 
+    def test_literal_reset_with_inline_comment_and_quoted_hash(self):
+        profile = self.home / ".zprofile"
+        original = HOME_LINE + '\nexport PATH="/usr/bin:/bin:/tmp/local # tools"  # local tools\n'
+        profile.write_text(original)
+        self.install_path()
+        self.assert_login_works()
+        result = self.launch(probe='print -r -- "$PATH"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('/tmp/local # tools', result.stdout)
+        first = profile.read_bytes()
+        self.assertTrue(first.startswith(original.encode()))
+        self.install_path()
+        self.assert_login_works()
+        self.assertEqual(profile.read_bytes(), first)
+
+    def test_literal_reset_with_inline_comment(self):
+        profile = self.home / ".zprofile"
+        original = HOME_LINE + '\nexport PATH="/usr/bin:/bin"  # local tools\n'
+        profile.write_text(original)
+        self.install_path()
+        self.assert_login_works()
+        first = profile.read_bytes()
+        self.assertTrue(first.startswith(original.encode()))
+        self.install_path()
+        self.assert_login_works()
+        self.assertEqual(profile.read_bytes(), first)
+
     def test_later_path_extension_preserves_working_profile(self):
         profile = self.home / ".zprofile"
         original = HOME_LINE + '\nexport PATH="$HOME/student-tools:${PATH}"\n'

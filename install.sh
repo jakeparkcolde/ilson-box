@@ -497,9 +497,16 @@ path_line_to_add() {
         }
         registered && /^(export[[:space:]]+)?PATH=/ {
             value = substr($0, index($0, "=") + 1)
-            if (value ~ /^"[^"$`\\]*"$/ || value ~ /^\047[^\047]*\047$/)
-                value = substr(value, 2, length(value) - 2)
-            else if (value !~ /^[-[:alnum:]_.\/:]*$/) next
+            # A shell comment starts after whitespace outside the value.
+            if (match(value, /^"[^"$`\\]*"/) || match(value, /^\047[^\047]*\047/)) {
+                rest = substr(value, RLENGTH + 1)
+                value = substr(value, 2, RLENGTH - 2)
+            } else {
+                match(value, /^[-[:alnum:]_.\/:]*/)
+                rest = substr(value, RLENGTH + 1)
+                value = substr(value, 1, RLENGTH)
+            }
+            if (rest !~ /^([[:space:]]+#.*)?$/) next
             reset = !index(":" value ":", ":" ENVIRON["ILSON_BIN"] ":")
         }
         END {
