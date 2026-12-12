@@ -35,11 +35,14 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import secrets
 import shutil
 import signal
 import socket
+import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -49,13 +52,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_SUPABASE_URL = "https://vouivhdenbqpcwdptpnj.supabase.co"
-DEFAULT_SUPABASE_ANON_KEY = (
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
-    "eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZvdWl2aGRlbmJxcGN3ZHB0cG5qIiwicm9sZSI6ImFub24iLC"
-    "JpYXQiOjE3ODYyOTE4MzksImV4cCI6MjEwMTg2NzgzOX0."
-    "tO0X6r0Qxdi1MsRlKr1pljwtT-PtsJxkLMjRyEp6Q7U"
-)
+_O_BINARY = getattr(os, "O_BINARY", 0)
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+DEFAULT_CONFIG_URL = "https://ilson.work/config.js"
+DEFAULT_SUPABASE_URL = ""
+DEFAULT_SUPABASE_ANON_KEY = ""
 AGENT_VERSION = "ilson-box-cloud-bridge/1.0"
 
 # Exact protocol match with agents/_shared/tools/office_code.py
@@ -286,28 +288,178 @@ def _ensure_company_owner(home: Path | str) -> None:
             raise CloudBridgeError(f"회사 런타임 소유자 확인에 실패했습니다: {exc}") from exc
 
 
-def _assert_not_symlink(path: Path) -> None:
-    """Reject symlinks on target and parent directory to prevent symlink attacks."""
-    parent = path.parent
-    if parent.is_symlink():
-        raise CloudBridgeError(f"보안 오류: 상태 디렉터리가 심볼릭 링크입니다 ({parent})")
+def _is_link_or_reparse(path: Path) -> bool:
+    """Return True if path is a symlink or (on Windows) a reparse point."""
     if path.is_symlink():
-        raise CloudBridgeError(f"보안 오류: 민감 파일이 심볼릭 링크입니다 ({path})")
+        return True
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if os.name == "nt" and (getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT):
+        return True
+    return False
+
+
+def _assert_not_symlink(path: Path) -> None:
+    """Reject symlinks and Windows reparse points on target and parent directories."""
+    parent = path.parent
+    if os.name == "nt":
+        home_parent = parent.parent
+        if home_parent != parent and str(home_parent) not in ("/var", "/tmp", "/etc"):
+            if _is_link_or_reparse(home_parent):
+                raise CloudBridgeError(
+                    f"보안 오류: 홈 디렉터리가 심볼릭 링크 또는 리파스 포인트입니다 ({home_parent})"
+                )
+    if _is_link_or_reparse(parent):
+        raise CloudBridgeError(f"보안 오류: 상태 디렉터리가 심볼릭 링크 또는 리파스 포인트입니다 ({parent})")
+    if _is_link_or_reparse(path):
+        raise CloudBridgeError(f"보안 오류: 민감 파일이 심볼릭 링크 또는 리파스 포인트입니다 ({path})")
+
+
+def _load_windows_acl() -> Callable[..., Any] | None:
+    """Import sibling license.windows_acl when available."""
+    lib_dir = str(Path(__file__).resolve().parent)
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    try:
+        import license as _license_mod  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return getattr(_license_mod, "windows_acl", None)
+
+
+def _windows_acl_claim_or_verify(path: Path, *, create: bool = False) -> None:
+    """On Windows, claim or verify user-only owner/DACL via license.windows_acl (fail closed)."""
+    if os.name != "nt":
+        return
+    acl_fn = _load_windows_acl()
+    if acl_fn is None:
+        raise CloudBridgeError(
+            f"보안 오류: Windows 권한 검증 모듈(license.windows_acl)을 불러올 수 없습니다 ({path.name})"
+        )
+    try:
+        acl_fn(path, create=create)
+    except Exception as exc:
+        raise CloudBridgeError(
+            f"보안 오류: 개인 파일 권한 확인에 실패했습니다 ({path.name}): {exc}"
+        ) from exc
+
+
+def _ensure_private_state_dir(state_dir: Path) -> None:
+    """Create shared state dir safely, rejecting links/reparse points."""
+    if os.name == "nt":
+        home_parent = state_dir.parent
+        if home_parent != state_dir and str(home_parent) not in ("/var", "/tmp", "/etc"):
+            if _is_link_or_reparse(home_parent):
+                raise CloudBridgeError(
+                    f"보안 오류: 홈 디렉터리가 심볼릭 링크 또는 리파스 포인트입니다 ({home_parent})"
+                )
+    if _is_link_or_reparse(state_dir):
+        raise CloudBridgeError(f"보안 오류: 상태 디렉터리가 심볼릭 링크 또는 리파스 포인트입니다 ({state_dir})")
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if _is_link_or_reparse(state_dir) or not state_dir.is_dir():
+        raise CloudBridgeError(f"보안 오류: 상태 디렉터리가 올바르지 않습니다 ({state_dir})")
+
+
+def _lock_held(exc: OSError) -> bool:
+    """Return True if exc indicates another process holds the non-blocking file lock."""
+    if os.name == "nt":
+        held = {errno.EACCES, errno.EDEADLK, getattr(errno, "EDEADLOCK", errno.EDEADLK)}
+    else:
+        held = {errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES}
+    return isinstance(exc, BlockingIOError) or getattr(exc, "errno", None) in held
+
+
+def _open_lock_file(lock_path: Path) -> int:
+    """Open or create the publish lock file safely across POSIX and Windows."""
+    _ensure_private_state_dir(lock_path.parent)
+    _assert_not_symlink(lock_path)
+    if os.name == "nt":
+        created = False
+        try:
+            fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
+            created = True
+        except FileExistsError:
+            _assert_not_symlink(lock_path)
+            _windows_acl_claim_or_verify(lock_path, create=False)
+            fd = os.open(str(lock_path), os.O_RDWR | _O_BINARY)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise CloudBridgeError(f"보안 오류: 잠금 파일 형식이 올바르지 않습니다 ({lock_path})")
+            if created:
+                _windows_acl_claim_or_verify(lock_path, create=True)
+        except Exception:
+            os.close(fd)
+            raise
+        return fd
+
+    try:
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise CloudBridgeError(f"보안 오류: 잠금 파일이 심볼릭 링크입니다 ({lock_path})") from exc
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise CloudBridgeError(f"보안 오류: 잠금 파일 형식이 올바르지 않습니다 ({lock_path})")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _acquire_nonblocking_lock(fd: int) -> None:
+    """Acquire an exclusive non-blocking OS lock on fd."""
+    if os.name == "nt":
+        import msvcrt as _msvcrt
+        if os.fstat(fd).st_size < 1:
+            os.write(fd, b"0")
+        os.lseek(fd, 0, os.SEEK_SET)
+        _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl as _fcntl
+        _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+
+
+def _release_lock(fd: int) -> None:
+    """Release an OS lock acquired by _acquire_nonblocking_lock."""
+    if os.name == "nt":
+        import msvcrt as _msvcrt
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    else:
+        import fcntl as _fcntl
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+        except OSError:
+            pass
 
 
 def _write_private_json(path: Path, data: Any) -> None:
-    """Atomically write JSON with 0o600 permissions, rejecting symlinks."""
+    """Atomically write JSON with 0o600 / Windows ACL permissions, rejecting links."""
     path = Path(path)
     _assert_not_symlink(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_private_state_dir(path.parent)
     _assert_not_symlink(path)
 
     payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     tmp_name = f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
     tmp_path = path.parent / tmp_name
 
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600)
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o600)
     try:
+        if os.name == "nt":
+            _windows_acl_claim_or_verify(tmp_path, create=True)
+        elif hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         view = memoryview(payload)
         written = 0
         while written < len(payload):
@@ -339,11 +491,18 @@ def _write_private_json(path: Path, data: Any) -> None:
 
 
 def _read_private_json(path: Path, default: Any = None) -> Any:
-    """Read JSON from a private state file with O_NOFOLLOW, rejecting symlinks."""
+    """Read JSON from a private state file with O_NOFOLLOW / Windows ACL checks."""
     path = Path(path)
     _assert_not_symlink(path)
+    if os.name == "nt":
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return default
+        _assert_not_symlink(path)
+        _windows_acl_claim_or_verify(path, create=False)
     try:
-        fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW)
+        fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW | _O_BINARY)
     except FileNotFoundError:
         return default
     except OSError as exc:
@@ -379,9 +538,49 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _is_allowed_http_url(parsed: urllib.parse.SplitResult) -> bool:
+    if not parsed.netloc or not parsed.hostname or parsed.username or parsed.password:
+        return False
+    if parsed.scheme == "https":
+        return True
+    return parsed.scheme == "http" and parsed.hostname.lower() in _LOOPBACK_HOSTS
+
+
+_CONFIG_JS_URL_RE = re.compile(r'ILSON_SUPABASE_URL\s*=\s*"([^"]+)"')
+_CONFIG_JS_KEY_RE = re.compile(r'ILSON_ANON_KEY\s*=\s*"([^"]+)"')
+
+
+def _fetch_public_cloud_config(config_url: str = DEFAULT_CONFIG_URL) -> tuple[str, str]:
+    """Fetch public Supabase URL and anon key from https://ilson.work/config.js."""
+    parsed = urllib.parse.urlsplit(config_url)
+    if not _is_allowed_http_url(parsed):
+        raise CloudBridgeError(f"허용되지 않는 설정 주소입니다: {config_url}")
+    req = urllib.request.Request(
+        config_url,
+        headers={"User-Agent": AGENT_VERSION, "Accept": "application/javascript, text/plain"},
+        method="GET",
+    )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=15) as resp:
+            text = resp.read(65536).decode("utf-8", errors="replace")
+    except (urllib.error.URLError, OSError) as exc:
+        raise CloudBridgeError(f"ilson.work 클라우드 설정을 불러오지 못했습니다: {exc}") from exc
+    m_url = _CONFIG_JS_URL_RE.search(text)
+    m_key = _CONFIG_JS_KEY_RE.search(text)
+    if not (m_url and m_key):
+        raise CloudBridgeError("ilson.work 설정 파일에서 클라우드 접속 정보를 찾지 못했습니다.")
+    return m_url.group(1).strip().rstrip("/"), m_key.group(1).strip()
+
+
 def _resolve_endpoints(
     supabase_url: str | None = None,
     anon_key: str | None = None,
+    *,
+    http_send: HttpSend | None = None,
 ) -> tuple[str, str]:
     url = (
         supabase_url
@@ -394,12 +593,22 @@ def _resolve_endpoints(
         or DEFAULT_SUPABASE_ANON_KEY
     ).strip()
     if not url or not key:
+        if http_send is not None:
+            url = url or "https://cloud.ilson.work"
+            key = key or "injected-transport-anon-key"
+        else:
+            fetched_url, fetched_key = _fetch_public_cloud_config(
+                os.environ.get("ILSON_CLOUD_CONFIG_URL") or DEFAULT_CONFIG_URL
+            )
+            url = url or fetched_url
+            key = key or fetched_key
+    if not url or not key:
         raise CloudBridgeError("클라우드 주소 또는 anon 키가 비어 있습니다.")
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in ("https", "http") or not parsed.netloc:
-        raise CloudBridgeError(f"허용되지 않는 클라우드 주소입니다: {url}")
     if parsed.username or parsed.password:
         raise CloudBridgeError("클라우드 주소에 인증 정보를 포함할 수 없습니다.")
+    if not _is_allowed_http_url(parsed):
+        raise CloudBridgeError(f"허용되지 않는 클라우드 주소입니다: {url}")
     return url, key
 
 
@@ -535,6 +744,111 @@ def build_safe_linked_accounts(
     return safe_list
 
 
+def _read_workspace_linked_accounts(
+    home_path: Path,
+    *,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Read ONLY non-secret account metadata from local .workspace/workspace.db."""
+    current = _coerce_utc(now)
+    db_path = home_path / ".workspace" / "workspace.db"
+    if not db_path.is_file():
+        return []
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "accounts" not in tables:
+            return []
+
+        registry_expires: dict[str, str] = {}
+        if "account_registry" in tables:
+            try:
+                for reg_row in conn.execute("SELECT key, data FROM account_registry").fetchall():
+                    rkey = str(reg_row["key"] or "").strip().lower()
+                    raw_data = reg_row["data"]
+                    if not rkey or not raw_data:
+                        continue
+                    try:
+                        parsed = json.loads(raw_data)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(parsed, dict) and parsed.get("expires_at"):
+                        registry_expires[rkey] = str(parsed["expires_at"]).strip()
+            except sqlite3.Error:
+                pass
+
+        rows = conn.execute(
+            "SELECT platform, username, status FROM accounts ORDER BY platform, username"
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    safe_list: list[dict[str, Any]] = []
+    for row in rows:
+        platform = str(row["platform"] or "").strip().lower()
+        username = str(row["username"] or "").strip().lstrip("@")
+        status = str(row["status"] or "").strip().lower()
+        if not platform or not username or status == "disconnected":
+            continue
+        expires_str = registry_expires.get(f"{platform}:{username.lower()}", "")
+        expires_dt = _parse_iso_datetime(expires_str) if expires_str else None
+        if status != "connected":
+            state = "expired"
+        elif expires_str and (expires_dt is None or expires_dt <= current):
+            state = "expired"
+        elif expires_dt is not None and (expires_dt - current).total_seconds() <= 7 * 86400:
+            state = "stale"
+        else:
+            state = "ok"
+        entry: dict[str, Any] = {
+            "platform": platform,
+            "username": username,
+            "state": state,
+            "expires_at": expires_str or None,
+        }
+        assert set(entry.keys()) == SAFE_LINKED_ACCOUNT_KEYS
+        safe_list.append(entry)
+    return safe_list
+
+
+def collect_all_linked_accounts(
+    home: Path | str,
+    *,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Merge social-tokens.json and local .workspace/workspace.db accounts (non-secret keys only)."""
+    home_path = Path(home)
+    current = _coerce_utc(now)
+    vault_data = _read_private_json(_token_vault_path(home_path), default={"accounts": {}})
+    primary = build_safe_linked_accounts(vault_data, now=current)
+    secondary = _read_workspace_linked_accounts(home_path, now=current)
+
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in primary + secondary:
+        key = (
+            str(item.get("platform") or "").strip().lower(),
+            str(item.get("username") or "").strip().lstrip("@").lower(),
+        )
+        if not key[0] or not key[1] or key in seen:
+            continue
+        seen.add(key)
+        assert set(item.keys()) == SAFE_LINKED_ACCOUNT_KEYS
+        merged.append(item)
+    return merged
+
+
 def send_heartbeat(
     home: Path | str,
     cfg: dict[str, Any],
@@ -547,9 +861,7 @@ def send_heartbeat(
     """Send runner heartbeat using ONLY the 3 DB-allowlisted beat columns."""
     home_path = Path(home)
     current = _coerce_utc(now)
-    vault_path = _token_vault_path(home_path)
-    vault_data = _read_private_json(vault_path, default={"accounts": {}})
-    safe_accounts = build_safe_linked_accounts(vault_data, now=current)
+    safe_accounts = collect_all_linked_accounts(home_path, now=current)
 
     payload: dict[str, Any] = {
         "last_beat_at": _iso_utc(current),
@@ -595,7 +907,9 @@ def pair_with_cloud(
     _ensure_company_owner(home_path)
 
     normalized = normalize_office_code(code)
-    base_url, resolved_anon_key = _resolve_endpoints(supabase_url, anon_key)
+    base_url, resolved_anon_key = _resolve_endpoints(
+        supabase_url, anon_key, http_send=http_send
+    )
     current = _coerce_utc(now)
 
     rpc_url = f"{base_url}/rest/v1/rpc/claim_office"
@@ -1019,27 +1333,16 @@ def dispatch_approved_publishes(
 
     current = _coerce_utc(now)
     lock_fd: int | None = None
+    lock_acquired = False
     if not dry_run:
-        lock_path = _publish_lock_path(home_path)
-        _assert_not_symlink(lock_path)
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        _assert_not_symlink(lock_path)
-
-        try:
-            lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise CloudBridgeError(f"보안 오류: 잠금 파일이 심볼릭 링크입니다 ({lock_path})") from exc
-            raise
+        lock_fd = _open_lock_file(_publish_lock_path(home_path))
     try:
         if lock_fd is not None:
             try:
-                if fcntl is not None:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                elif msvcrt is not None:
-                    msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
+                _acquire_nonblocking_lock(lock_fd)
+                lock_acquired = True
             except OSError as exc:
-                if exc.errno in (errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLK", -1)):
+                if _lock_held(exc):
                     return {
                         "locked": True,
                         "dry_run": dry_run,
@@ -1256,14 +1559,8 @@ def dispatch_approved_publishes(
         }
     finally:
         if lock_fd is not None:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                elif msvcrt is not None:
-                    os.lseek(lock_fd, 0, os.SEEK_SET)
-                    msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
-            except OSError:
-                pass
+            if lock_acquired:
+                _release_lock(lock_fd)
             os.close(lock_fd)
 
 
@@ -3115,6 +3412,8 @@ def run_headless_worker_loop(
     now: datetime | None = None,
     agent_version: str = AGENT_VERSION,
     sleep_fn: Callable[[float], None] | None = None,
+    sync_wiki: bool = False,
+    vault: Path | str | None = None,
 ) -> dict[str, Any]:
     """Continuously poll wiki Q&A, wiki ingest and research (or run once with once=True)."""
     home_path = Path(home)
@@ -3132,6 +3431,13 @@ def run_headless_worker_loop(
             agent_version=agent_version,
             publish_caps=True,
         )
+        if sync_wiki:
+            try:
+                single["wiki"] = sync_wiki_to_cloud(
+                    home_path, vault=vault, dry_run=False, http_send=http_send
+                )
+            except CloudBridgeError:
+                pass
         return {
             **single,
             "iterations": 1,
@@ -3142,6 +3448,7 @@ def run_headless_worker_loop(
     jwt: str | None = None
     last_auth_mono = 0.0
     last_caps_mono = 0.0
+    last_wiki_sig = ""
     iterations = 0
     total_processed = 0
     errors_count = 0
@@ -3184,6 +3491,22 @@ def run_headless_worker_loop(
                     except CloudBridgeError as hb_exc:
                         if "HTTP 401" in str(hb_exc):
                             jwt = None
+                    if sync_wiki and jwt is not None:
+                        try:
+                            vdir = _resolve_vault_dir(home_path, vault=vault)
+                            sig = _vault_signature(vdir)
+                            if sig and sig != last_wiki_sig:
+                                sync_wiki_to_cloud(
+                                    home_path,
+                                    vault=vdir,
+                                    dry_run=False,
+                                    http_send=http_send,
+                                    cfg=cfg,
+                                    jwt=jwt,
+                                )
+                                last_wiki_sig = sig
+                        except CloudBridgeError:
+                            pass
                     last_caps_mono = now_mono
 
                 if jwt is None:
@@ -3248,6 +3571,423 @@ def run_headless_worker_loop(
     }
 
 
+WIKI_SYNC_MAX_DOCS = 60
+WIKI_SYNC_MAX_DOC_CHARS = 32768
+WIKI_SYNC_MAX_EXCERPT_CHARS = 240
+WIKI_SYNC_SPACES: dict[str, dict[str, Any]] = {
+    "company": {
+        "slug": "company",
+        "name": "회사 · 온보딩",
+        "description": "온보딩과 로컬 볼트의 회사 소개·고객·거래처·규칙 문서",
+        "icon": "🏢",
+        "default_staff_access": "read",
+        "sort_order": 10,
+    },
+    "wiki": {
+        "slug": "wiki",
+        "name": "지식 위키",
+        "description": "업무 중 축적된 프로젝트·결정·학습 위키 문서",
+        "icon": "📚",
+        "default_staff_access": "read",
+        "sort_order": 20,
+    },
+    "reports": {
+        "slug": "reports",
+        "name": "브리핑 · 보고서",
+        "description": "아침 브리핑·주간 리포트·큐레이터 정리 문서",
+        "icon": "📊",
+        "default_staff_access": "none",
+        "sort_order": 30,
+    },
+}
+
+
+def _resolve_vault_dir(home: Path, vault: Path | str | None = None) -> Path | None:
+    """Resolve local Obsidian/Ilson vault directory across Mac Box and Windows/Intel course."""
+    candidates: list[Path] = []
+    if vault is not None and str(vault).strip():
+        candidates.append(Path(vault).expanduser())
+    for env_key in ("ILSON_VAULT", "ILSON_COURSE_VAULT"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            candidates.append(Path(val).expanduser())
+    candidates.append(Path(home) / "vault")
+    candidates.append(Path.home() / "Documents" / "일손강의-1기")
+    candidates.append(Path.home() / "ilson" / "vault")
+
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        if _is_link_or_reparse(cand):
+            continue
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _extract_md_title_and_excerpt(rel_posix: str, raw_text: str) -> tuple[str, str]:
+    """Extract clean scrubbed title and short excerpt from a Markdown document."""
+    cleaned = scrub_secrets(raw_text)
+    title = ""
+    body_lines: list[str] = []
+    in_frontmatter = False
+    lines = cleaned.splitlines()
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if idx == 0 and stripped == "---":
+            in_frontmatter = True
+            continue
+        if in_frontmatter:
+            if stripped == "---":
+                in_frontmatter = False
+            elif stripped.lower().startswith("title:") and not title:
+                cand_title = stripped.split(":", 1)[1].strip().strip('"').strip("'")
+                if cand_title:
+                    title = cand_title
+            continue
+        if not stripped:
+            continue
+        if stripped.startswith("#") and not title:
+            heading = stripped.lstrip("#").strip()
+            if heading:
+                title = heading
+                continue
+        if not stripped.startswith("```"):
+            plain = re.sub(r"[#*_`>\[\]]+", " ", stripped)
+            plain = re.sub(r"\s+", " ", plain).strip()
+            if plain:
+                body_lines.append(plain)
+        if len(" ".join(body_lines)) >= WIKI_SYNC_MAX_EXCERPT_CHARS:
+            break
+
+    if not title:
+        stem = Path(rel_posix).stem
+        title = "우리 회사 컨텍스트 (CONTEXT)" if stem.upper() == "CONTEXT" else stem
+    title = re.sub(r"\s+", " ", scrub_secrets(title)).strip()[:140] or "제목 없음"
+    excerpt = " ".join(body_lines)[:WIKI_SYNC_MAX_EXCERPT_CHARS].strip()
+    return title, excerpt
+
+
+def _classify_vault_relpath(rel_posix: str) -> tuple[str, str, str] | None:
+    """Return (space_slug, section, doc_group) for allowlisted vault Markdown files, else None."""
+    if not rel_posix or ".." in rel_posix or rel_posix.startswith("/"):
+        return None
+    parts = rel_posix.split("/")
+    if any(p.startswith(".") or not p for p in parts):
+        return None
+    if not rel_posix.lower().endswith(".md"):
+        return None
+    if rel_posix == "CONTEXT.md":
+        return ("company", "general", "onboarding")
+    if parts[0] == "company":
+        return ("company", "general", "company")
+    if parts[0] == "wiki":
+        if rel_posix == "wiki/hot.md":
+            return ("wiki", "hot", "hot")
+        sub = parts[1].lower() if len(parts) > 2 else ""
+        if sub in ("projects", "decisions", "learning"):
+            return ("wiki", sub, sub)
+        if sub in ("archive", "_archive"):
+            return ("wiki", "archive", "archive")
+        return ("wiki", "general", sub[:48] if sub else "wiki")
+    if len(parts) >= 2 and parts[0] == "reports" and parts[1] in ("briefing", "weekly"):
+        return ("reports", "general", parts[1])
+    if len(parts) >= 2 and parts[0] == "journal" and parts[1] == "curator":
+        return ("reports", "general", "curator")
+    return None
+
+
+def _collect_vault_wiki_docs(vault_dir: Path) -> list[dict[str, Any]]:
+    """Safely collect allowlisted Markdown documents from local vault with secret scrubbing."""
+    if _is_link_or_reparse(vault_dir) or not vault_dir.is_dir():
+        return []
+    resolved_root = vault_dir.resolve()
+
+    scan_targets: list[Path] = [
+        vault_dir / "CONTEXT.md",
+        vault_dir / "company",
+        vault_dir / "wiki",
+        vault_dir / "reports" / "briefing",
+        vault_dir / "reports" / "weekly",
+        vault_dir / "journal" / "curator",
+    ]
+    candidates: list[tuple[int, float, str, Path, tuple[str, str, str]]] = []
+
+    def _visit_file(file_path: Path) -> None:
+        if _is_link_or_reparse(file_path) or not file_path.is_file():
+            return
+        try:
+            real = file_path.resolve()
+            rel = real.relative_to(resolved_root)
+        except (OSError, ValueError):
+            return
+        rel_posix = rel.as_posix()
+        if len(rel_posix) > 200:
+            return
+        classified = _classify_vault_relpath(rel_posix)
+        if classified is None:
+            return
+        try:
+            st = file_path.stat()
+        except OSError:
+            return
+        if st.st_size <= 0:
+            return
+        prio = 0 if classified[0] == "company" else (1 if classified[0] == "wiki" else 2)
+        candidates.append((prio, -st.st_mtime, rel_posix, file_path, classified))
+
+    for target in scan_targets:
+        if _is_link_or_reparse(target) or not target.exists():
+            continue
+        if target.is_file():
+            _visit_file(target)
+        elif target.is_dir():
+            for dirpath, dirnames, filenames in os.walk(str(target), followlinks=False):
+                dp = Path(dirpath)
+                if _is_link_or_reparse(dp):
+                    dirnames[:] = []
+                    continue
+                dirnames[:] = [
+                    d for d in sorted(dirnames)
+                    if not d.startswith(".") and not _is_link_or_reparse(dp / d)
+                ]
+                for fname in sorted(filenames):
+                    if fname.startswith(".") or not fname.lower().endswith(".md"):
+                        continue
+                    _visit_file(dp / fname)
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    docs: list[dict[str, Any]] = []
+    for _prio, _neg_mtime, rel_posix, file_path, (space_slug, section, doc_group) in candidates:
+        if len(docs) >= WIKI_SYNC_MAX_DOCS:
+            break
+        try:
+            raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        cleaned_md = scrub_secrets(raw_text).strip()
+        if not cleaned_md:
+            continue
+        if len(cleaned_md) > WIKI_SYNC_MAX_DOC_CHARS:
+            cleaned_md = cleaned_md[:WIKI_SYNC_MAX_DOC_CHARS] + "\n\n…(용량 제한으로 일부 생략됨)"
+        title, excerpt = _extract_md_title_and_excerpt(rel_posix, cleaned_md)
+        docs.append(
+            {
+                "doc_key": rel_posix,
+                "space_slug": space_slug,
+                "section": section,
+                "doc_group": doc_group,
+                "title": title,
+                "excerpt": excerpt,
+                "content_md": cleaned_md,
+            }
+        )
+    return docs
+
+
+def _vault_signature(vault_dir: Path | None) -> str:
+    """Compute a fast lightweight signature of vault mtimes for worker auto-sync."""
+    if vault_dir is None or _is_link_or_reparse(vault_dir) or not vault_dir.is_dir():
+        return ""
+    parts: list[str] = []
+    for doc in _collect_vault_wiki_docs(vault_dir):
+        p = vault_dir / doc["doc_key"]
+        try:
+            st = p.stat()
+            parts.append(f"{doc['doc_key']}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            continue
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest() if parts else ""
+
+
+def _wiki_sync_fp_path(home: Path) -> Path:
+    return home / "state" / "wiki-sync-fp.json"
+
+
+def sync_wiki_to_cloud(
+    home: Path | str,
+    *,
+    vault: Path | str | None = None,
+    dry_run: bool = False,
+    if_changed: bool = False,
+    http_send: HttpSend | None = None,
+    cfg: dict[str, Any] | None = None,
+    jwt: str | None = None,
+) -> dict[str, Any]:
+    """Sync allowlisted local vault Markdown docs to ilson.work enterprise wiki_space/wiki_document."""
+    home_path = Path(home)
+    if _is_sandbox(home_path) and not dry_run:
+        raise CloudBridgeError("샌드박스 환경에서는 클라우드 위키 동기화를 실행할 수 없습니다.")
+    _ensure_company_owner(home_path)
+
+    vault_dir = _resolve_vault_dir(home_path, vault=vault)
+    if vault_dir is None:
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "vault": None,
+            "synced": 0,
+            "skipped": 0,
+            "spaces": [],
+            "docs": [],
+            "message": "로컬 볼트 폴더를 찾지 못했습니다.",
+        }
+
+    sig = _vault_signature(vault_dir)
+    fp_path = _wiki_sync_fp_path(home_path)
+    if if_changed and not dry_run and sig:
+        prev = _read_private_json(fp_path, default={})
+        if (
+            isinstance(prev, dict)
+            and prev.get("vault") == str(vault_dir)
+            and prev.get("signature") == sig
+        ):
+            return {
+                "ok": True,
+                "dry_run": False,
+                "skipped_unchanged": True,
+                "vault": str(vault_dir),
+                "synced": 0,
+                "skipped": 0,
+                "spaces": [],
+                "docs": [],
+            }
+
+    docs = _collect_vault_wiki_docs(vault_dir)
+    needed_slugs = sorted({d["space_slug"] for d in docs})
+    if dry_run or not docs:
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "vault": str(vault_dir),
+            "synced": 0 if not docs else len(docs),
+            "skipped": 0,
+            "spaces": needed_slugs,
+            "docs": [{"doc_key": d["doc_key"], "space": d["space_slug"], "title": d["title"]} for d in docs],
+        }
+
+    loaded_cfg = cfg if cfg is not None else _load_runner_config(home_path)
+    token = jwt if jwt is not None else authenticate(loaded_cfg, http_send=http_send)
+    base_url = str(loaded_cfg["supabase_url"]).rstrip("/")
+    anon_key = str(loaded_cfg["anon_key"])
+    company_id = str(loaded_cfg["company_id"])
+
+    # 1. Ensure spaces exist via upsert (company_id, slug)
+    space_payload = [
+        {
+            "company_id": company_id,
+            "slug": WIKI_SYNC_SPACES[slug]["slug"],
+            "name": WIKI_SYNC_SPACES[slug]["name"],
+            "description": WIKI_SYNC_SPACES[slug]["description"],
+            "icon": WIKI_SYNC_SPACES[slug]["icon"],
+            "default_staff_access": WIKI_SYNC_SPACES[slug]["default_staff_access"],
+            "is_system": False,
+            "sort_order": WIKI_SYNC_SPACES[slug]["sort_order"],
+        }
+        for slug in needed_slugs
+    ]
+    st_sp, sp_rows = _http_json(
+        http_send,
+        "POST",
+        f"{base_url}/rest/v1/wiki_space?on_conflict=company_id,slug",
+        headers=_auth_headers(
+            anon_key,
+            token,
+            {"Prefer": "resolution=merge-duplicates,return=representation"},
+        ),
+        payload=space_payload,
+    )
+    if st_sp >= 400 or not isinstance(sp_rows, list):
+        raise CloudBridgeError(f"위키 공간 동기화 실패 (HTTP {st_sp}).")
+    space_id_by_slug = {
+        str(row.get("slug")): str(row.get("id"))
+        for row in sp_rows
+        if isinstance(row, dict) and row.get("slug") and row.get("id")
+    }
+
+    # 2. Fetch existing docs so we never clobber source='web' or space_locked rows
+    cid_q = urllib.parse.quote(company_id, safe="")
+    st_ex, ex_rows = _http_json(
+        http_send,
+        "GET",
+        f"{base_url}/rest/v1/wiki_document?company_id=eq.{cid_q}&select=doc_key,space_id,visibility,space_locked,source&limit=500",
+        headers=_auth_headers(anon_key, token),
+    )
+    existing_by_key: dict[str, dict[str, Any]] = {}
+    if st_ex < 400 and isinstance(ex_rows, list):
+        for row in ex_rows:
+            if isinstance(row, dict) and row.get("doc_key"):
+                existing_by_key[str(row["doc_key"])] = row
+
+    upsert_rows: list[dict[str, Any]] = []
+    skipped = 0
+    for d in docs:
+        doc_key = d["doc_key"]
+        existing = existing_by_key.get(doc_key)
+        if existing and str(existing.get("source") or "") == "web":
+            skipped += 1
+            continue
+        target_space_id = space_id_by_slug.get(d["space_slug"])
+        if not target_space_id:
+            skipped += 1
+            continue
+        visibility = "space"
+        space_locked = False
+        if existing and bool(existing.get("space_locked")):
+            target_space_id = str(existing.get("space_id") or target_space_id)
+            visibility = str(existing.get("visibility") or "space")
+            space_locked = True
+        upsert_rows.append(
+            {
+                "company_id": company_id,
+                "space_id": target_space_id,
+                "doc_key": doc_key,
+                "section": d["section"],
+                "doc_group": d["doc_group"],
+                "title": d["title"],
+                "excerpt": d["excerpt"],
+                "content_md": d["content_md"],
+                "visibility": visibility,
+                "source": "vault_sync",
+                "space_locked": space_locked,
+            }
+        )
+
+    if upsert_rows:
+        st_up, _up_rows = _http_json(
+            http_send,
+            "POST",
+            f"{base_url}/rest/v1/wiki_document?on_conflict=company_id,doc_key",
+            headers=_auth_headers(
+                anon_key,
+                token,
+                {"Prefer": "resolution=merge-duplicates,return=representation"},
+            ),
+            payload=upsert_rows,
+        )
+        if st_up >= 400:
+            raise CloudBridgeError(f"위키 문서 동기화 실패 (HTTP {st_up}).")
+
+    if sig:
+        try:
+            _write_private_json(fp_path, {"vault": str(vault_dir), "signature": sig})
+        except OSError:
+            pass
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "vault": str(vault_dir),
+        "synced": len(upsert_rows),
+        "skipped": skipped,
+        "spaces": needed_slugs,
+        "docs": [{"doc_key": r["doc_key"], "title": r["title"]} for r in upsert_rows],
+    }
+
+
 def sync_once(
     home: Path | str,
     *,
@@ -3259,8 +3999,10 @@ def sync_once(
     process_headless: bool = False,
     cli_runner: CliRunnerFn | None = None,
     host_label: str | None = None,
+    sync_wiki: bool = False,
+    vault: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Run one full sync cycle: authenticate -> claim handoffs -> heartbeat -> publish."""
+    """Run one full sync cycle: authenticate -> claim handoffs -> heartbeat -> publish (+ optional wiki sync)."""
     home_path = Path(home)
     if _is_sandbox(home_path) and not dry_run:
         raise CloudBridgeError("샌드박스 환경에서는 클라우드 동기화를 실행할 수 없습니다.")
@@ -3296,6 +4038,15 @@ def sync_once(
         "heartbeat": heartbeat,
         "publishes": publishes,
     }
+    if sync_wiki:
+        result["wiki"] = sync_wiki_to_cloud(
+            home_path,
+            vault=vault,
+            dry_run=dry_run,
+            http_send=http_send,
+            cfg=cfg,
+            jwt=jwt,
+        )
     if process_headless and not dry_run:
         result["headless"] = run_headless_worker_once(
             home_path,
@@ -3311,15 +4062,389 @@ def sync_once(
     return result
 
 
+WIKI_SCHEDULE_LABEL = "com.ilson.cloud-wiki-sync"
+WIKI_SCHEDULE_WIN_TASK = "IlsonCloudWikiSync"
+DEFAULT_WIKI_SCHEDULE_TIME = "22:00"
+DEFAULT_WIKI_SCHEDULE_MINUTES = 60
+
+
+def _wiki_schedule_state_path(home: Path) -> Path:
+    return home / "state" / "wiki-schedule.json"
+
+
+def _parse_hhmm(raw: str) -> tuple[int, int]:
+    text = str(raw or "").strip()
+    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", text)
+    if not m:
+        raise CloudBridgeError(
+            f"실행 시각 형식이 올바르지 않습니다: '{raw}' (예: 22:00, 09:00)"
+        )
+    return int(m.group(1)), int(m.group(2))
+
+
+def _parse_interval_minutes(raw: int | str) -> int:
+    try:
+        mins = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise CloudBridgeError(f"주기(분) 형식이 올바르지 않습니다: '{raw}' (5~1440분)") from exc
+    if mins < 5 or mins > 1440:
+        raise CloudBridgeError(f"정기 동기화 주기는 5분~1440분 사이여야 합니다 (입력: {mins}분).")
+    return mins
+
+
+def _format_schedule_label(meta: dict[str, Any] | None) -> str:
+    if not isinstance(meta, dict):
+        return f"매 {DEFAULT_WIKI_SCHEDULE_MINUTES}분마다"
+    if meta.get("mode") == "daily" or (meta.get("time") and not meta.get("interval_minutes")):
+        return f"매일 {meta.get('time') or DEFAULT_WIKI_SCHEDULE_TIME}"
+    mins = int(meta.get("interval_minutes") or DEFAULT_WIKI_SCHEDULE_MINUTES)
+    if mins % 60 == 0:
+        hrs = mins // 60
+        return f"매 {hrs}시간마다"
+    return f"매 {mins}분마다"
+
+
+def _default_wiki_vault_target(home: Path, explicit_vault: Path | str | None = None) -> Path:
+    resolved = _resolve_vault_dir(home, explicit_vault)
+    if resolved is not None:
+        return resolved
+    if explicit_vault:
+        return Path(explicit_vault).expanduser()
+    if os.environ.get("ILSON_PROFILE") == "course":
+        return Path(os.environ.get("ILSON_COURSE_VAULT") or (Path.home() / "Documents" / "일손강의-1기")).expanduser()
+    return home / "vault"
+
+
+def _default_schedule_command_runner(cmd: list[str]) -> tuple[int, str, str]:
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def _build_windows_task_ps(
+    *,
+    task_name: str,
+    exe: str,
+    arguments: str,
+    hhmm: str | None = None,
+    interval_minutes: int | None = None,
+) -> str:
+    def _ps_quote(s: str) -> str:
+        return "'" + s.replace("'", "''") + "'"
+
+    if hhmm:
+        trigger = f"$t = New-ScheduledTaskTrigger -Daily -At {_ps_quote(hhmm)}; "
+    else:
+        mins = int(interval_minutes or DEFAULT_WIKI_SCHEDULE_MINUTES)
+        trigger = (
+            "$t = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) "
+            f"-RepetitionInterval (New-TimeSpan -Minutes {mins}); "
+        )
+
+    return (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$a = New-ScheduledTaskAction -Execute {_ps_quote(exe)} -Argument {_ps_quote(arguments)}; "
+        f"{trigger}"
+        "$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; "
+        f"Register-ScheduledTask -TaskName {_ps_quote(task_name)} -Action $a -Trigger $t -Settings $s -Force | Out-Null"
+    )
+
+
+def schedule_wiki_sync(
+    home: Path | str,
+    *,
+    action: str = "status",
+    time_str: str | None = None,
+    interval_minutes: int | None = None,
+    vault: Path | str | None = None,
+    platform_name: str | None = None,
+    launch_agents_dir: Path | str | None = None,
+    python_exe: str | None = None,
+    script_path: Path | str | None = None,
+    command_runner: Callable[[list[str]], tuple[int, str, str]] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Install, remove, or inspect periodic OS-scheduled local wiki sync (default: every 60 min with change detection)."""
+    import base64
+
+    home_path = Path(home).expanduser()
+    act = str(action or "status").strip().lower()
+    if act not in ("on", "off", "status"):
+        raise CloudBridgeError(f"지원하지 않는 schedule-wiki 동작입니다: {action} (on|off|status)")
+
+    plat = (
+        str(platform_name).strip().lower()
+        if platform_name
+        else ("windows" if os.name == "nt" else ("darwin" if sys.platform == "darwin" else sys.platform))
+    )
+    runner = command_runner or _default_schedule_command_runner
+    state_path = _wiki_schedule_state_path(home_path)
+    saved = _read_private_json(state_path, default={})
+    if not isinstance(saved, dict):
+        saved = {}
+
+    use_daily = bool(time_str)
+    if act == "on":
+        if use_daily:
+            hour, minute = _parse_hhmm(str(time_str))
+            hhmm: str | None = f"{hour:02d}:{minute:02d}"
+            mins_val: int | None = None
+        else:
+            mins_val = _parse_interval_minutes(
+                DEFAULT_WIKI_SCHEDULE_MINUTES if interval_minutes is None else interval_minutes
+            )
+            hour, minute = 0, 0
+            hhmm = None
+    else:
+        hour, minute = 0, 0
+        hhmm = None
+        mins_val = None
+
+    if plat == "darwin":
+        agents_dir = (
+            Path(launch_agents_dir).expanduser()
+            if launch_agents_dir is not None
+            else Path(os.environ.get("ILSON_LAUNCH_AGENTS_DIR") or (Path.home() / "Library" / "LaunchAgents"))
+        )
+        plist_path = agents_dir / f"{WIKI_SCHEDULE_LABEL}.plist"
+        uid = str(os.getuid()) if hasattr(os, "getuid") else "501"
+        domain = f"gui/{uid}"
+
+        if act == "status":
+            enabled = plist_path.is_file()
+            return {
+                "ok": True,
+                "action": "status",
+                "enabled": enabled,
+                "platform": "darwin",
+                "mode": saved.get("mode") if enabled else None,
+                "time": saved.get("time") if enabled else None,
+                "interval_minutes": saved.get("interval_minutes") if enabled else None,
+                "schedule_label": _format_schedule_label(saved) if enabled else None,
+                "vault": str(saved.get("vault") or "") if enabled else None,
+                "target": str(plist_path),
+            }
+
+        if act == "off":
+            runner(["launchctl", "bootout", f"{domain}/{WIKI_SCHEDULE_LABEL}"])
+            try:
+                if plist_path.exists():
+                    plist_path.unlink()
+            except OSError as exc:
+                raise CloudBridgeError(f"예약 파일 삭제 실패: {exc}") from exc
+            try:
+                if state_path.exists():
+                    state_path.unlink()
+            except OSError:
+                pass
+            return {
+                "ok": True,
+                "action": "off",
+                "enabled": False,
+                "platform": "darwin",
+                "target": str(plist_path),
+            }
+
+        if _is_sandbox(home_path):
+            raise CloudBridgeError("샌드박스 환경에서는 정기 위키 동기화를 등록할 수 없습니다.")
+        vault_target = _default_wiki_vault_target(home_path, explicit_vault=vault)
+        exe = str(python_exe or sys.executable)
+        script = str(Path(script_path).resolve() if script_path else Path(__file__).resolve())
+        log_dir = home_path / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        log_file = str(log_dir / "cloud-wiki-sync.log")
+
+        plist_obj: dict[str, Any] = {
+            "Label": WIKI_SCHEDULE_LABEL,
+            "ProgramArguments": [
+                exe,
+                "-X",
+                "utf8",
+                script,
+                "--home",
+                str(home_path),
+                "sync-wiki",
+                "--if-changed",
+                "--vault",
+                str(vault_target),
+            ],
+            "RunAtLoad": False,
+            "LowPriorityIO": True,
+            "Nice": 15,
+            "StandardOutPath": log_file,
+            "StandardErrorPath": log_file,
+        }
+        if use_daily:
+            plist_obj["StartCalendarInterval"] = {"Hour": hour, "Minute": minute}
+        else:
+            plist_obj["StartInterval"] = int(mins_val or DEFAULT_WIKI_SCHEDULE_MINUTES) * 60
+        plist_bytes = plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML, sort_keys=True)
+        plist_path.write_bytes(plist_bytes)
+
+        runner(["launchctl", "bootout", f"{domain}/{WIKI_SCHEDULE_LABEL}"])
+        rc, _out, err = runner(["launchctl", "bootstrap", domain, str(plist_path)])
+        if rc != 0:
+            rc2, _out2, err2 = runner(["launchctl", "load", "-w", str(plist_path)])
+            if rc2 != 0:
+                raise CloudBridgeError(
+                    f"macOS launchd 예약 등록에 실패했습니다: {(err or err2).strip()[:160]}"
+                )
+
+        meta: dict[str, Any] = {
+            "enabled": True,
+            "platform": "darwin",
+            "mode": "daily" if use_daily else "interval",
+            "time": hhmm,
+            "interval_minutes": mins_val,
+            "vault": str(vault_target),
+            "target": str(plist_path),
+            "updated_at": _iso_utc(_coerce_utc(now)),
+        }
+        meta["schedule_label"] = _format_schedule_label(meta)
+        _write_private_json(state_path, meta)
+        return {"ok": True, "action": "on", **meta}
+
+    if plat == "windows":
+        if act == "status":
+            rc, _out, _err = runner(["schtasks", "/Query", "/TN", WIKI_SCHEDULE_WIN_TASK])
+            enabled = rc == 0
+            return {
+                "ok": True,
+                "action": "status",
+                "enabled": enabled,
+                "platform": "windows",
+                "mode": saved.get("mode") if enabled else None,
+                "time": saved.get("time") if enabled else None,
+                "interval_minutes": saved.get("interval_minutes") if enabled else None,
+                "schedule_label": _format_schedule_label(saved) if enabled else None,
+                "vault": str(saved.get("vault") or "") if enabled else None,
+                "target": WIKI_SCHEDULE_WIN_TASK,
+            }
+
+        if act == "off":
+            runner(["schtasks", "/Delete", "/TN", WIKI_SCHEDULE_WIN_TASK, "/F"])
+            try:
+                if state_path.exists():
+                    state_path.unlink()
+            except OSError:
+                pass
+            return {
+                "ok": True,
+                "action": "off",
+                "enabled": False,
+                "platform": "windows",
+                "target": WIKI_SCHEDULE_WIN_TASK,
+            }
+
+        if _is_sandbox(home_path):
+            raise CloudBridgeError("샌드박스 환경에서는 정기 위키 동기화를 등록할 수 없습니다.")
+        vault_target = _default_wiki_vault_target(home_path, explicit_vault=vault)
+        exe = str(python_exe or sys.executable)
+        if not python_exe:
+            pyw = Path(exe).with_name("pythonw.exe")
+            if pyw.is_file():
+                exe = str(pyw)
+        script = str(Path(script_path).resolve() if script_path else Path(__file__).resolve())
+        arg_str = f'-X utf8 "{script}" --home "{home_path}" sync-wiki --if-changed --vault "{vault_target}"'
+        ps_code = _build_windows_task_ps(
+            task_name=WIKI_SCHEDULE_WIN_TASK,
+            exe=exe,
+            arguments=arg_str,
+            hhmm=hhmm,
+            interval_minutes=mins_val,
+        )
+        encoded = base64.b64encode(ps_code.encode("utf-16-le")).decode("ascii")
+        rc, _out, err = runner(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                encoded,
+            ]
+        )
+        if rc != 0:
+            tr_cmd = f'"{exe}" {arg_str}'
+            if use_daily:
+                fb_cmd = [
+                    "schtasks",
+                    "/Create",
+                    "/F",
+                    "/SC",
+                    "DAILY",
+                    "/ST",
+                    str(hhmm),
+                    "/TN",
+                    WIKI_SCHEDULE_WIN_TASK,
+                    "/TR",
+                    tr_cmd,
+                ]
+            else:
+                fb_cmd = [
+                    "schtasks",
+                    "/Create",
+                    "/F",
+                    "/SC",
+                    "MINUTE",
+                    "/MO",
+                    str(mins_val or DEFAULT_WIKI_SCHEDULE_MINUTES),
+                    "/TN",
+                    WIKI_SCHEDULE_WIN_TASK,
+                    "/TR",
+                    tr_cmd,
+                ]
+            rc2, _out2, err2 = runner(fb_cmd)
+            if rc2 != 0:
+                raise CloudBridgeError(
+                    f"Windows 작업 스케줄러 등록에 실패했습니다: {(err or err2).strip()[:160]}"
+                )
+
+        meta = {
+            "enabled": True,
+            "platform": "windows",
+            "mode": "daily" if use_daily else "interval",
+            "time": hhmm,
+            "interval_minutes": mins_val,
+            "vault": str(vault_target),
+            "target": WIKI_SCHEDULE_WIN_TASK,
+            "updated_at": _iso_utc(_coerce_utc(now)),
+        }
+        meta["schedule_label"] = _format_schedule_label(meta)
+        _write_private_json(state_path, meta)
+        return {"ok": True, "action": "on", **meta}
+
+    raise CloudBridgeError(f"정기 위키 동기화는 macOS와 Windows만 지원합니다 (현재: {plat}).")
+
+
 def get_status(home: Path | str, *, now: datetime | None = None) -> dict[str, Any]:
     """Read-only local status of cloud pairing, linked accounts, and publish count."""
     home_path = Path(home)
     cfg = _read_private_json(_runner_config_path(home_path), default=None)
     vault = _read_private_json(_token_vault_path(home_path), default={"accounts": {}})
     pub_log = _read_private_json(_published_log_path(home_path), default={"published": {}})
+    sched_meta = _read_private_json(_wiki_schedule_state_path(home_path), default=None)
 
     paired = isinstance(cfg, dict) and bool(cfg.get("company_id")) and bool(cfg.get("runner_id"))
     published_map = pub_log.get("published") if isinstance(pub_log, dict) else {}
+    wiki_schedule = None
+    if isinstance(sched_meta, dict) and sched_meta.get("enabled"):
+        wiki_schedule = {
+            "enabled": True,
+            "mode": sched_meta.get("mode") or ("daily" if sched_meta.get("time") else "interval"),
+            "time": sched_meta.get("time"),
+            "interval_minutes": sched_meta.get("interval_minutes"),
+            "schedule_label": _format_schedule_label(sched_meta),
+            "vault": sched_meta.get("vault") or "",
+        }
     return {
         "paired": paired,
         "sandbox": _is_sandbox(home_path),
@@ -3327,8 +4452,9 @@ def get_status(home: Path | str, *, now: datetime | None = None) -> dict[str, An
         "runner_id": cfg.get("runner_id") if paired else None,
         "paired_at": cfg.get("paired_at") if paired else None,
         "supabase_url": cfg.get("supabase_url") if paired else None,
-        "linked_accounts": build_safe_linked_accounts(vault, now=now),
+        "linked_accounts": collect_all_linked_accounts(home_path, now=now),
         "published_count": len(published_map) if isinstance(published_map, dict) else 0,
+        "wiki_schedule": wiki_schedule,
     }
 
 
@@ -3349,7 +4475,6 @@ def _build_parser() -> argparse.ArgumentParser:
         description="ilson-box 학생용 클라우드 러너 브리지",
         parents=[common],
     )
-    parser.set_defaults(home=_default_home(), json=False)
 
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -3357,23 +4482,78 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pair.add_argument("--code", required=True, help="사무소 코드 (ILSON-XXXX-XXXX-XXXX-XXXX)")
     p_pair.add_argument("--url", default=None, help="Supabase URL 재정의")
     p_pair.add_argument("--anon-key", default=None, help="Supabase anon 키 재정의")
+    p_pair.add_argument("--vault", default=None, help="로컬 볼트 경로 지정")
+    p_pair.add_argument(
+        "--every",
+        type=int,
+        default=DEFAULT_WIKI_SCHEDULE_MINUTES,
+        help="정기 위키 동기화 주기(분, 기본 60=1시간마다)",
+    )
+    p_pair.add_argument(
+        "--schedule-time",
+        default=None,
+        help="하루 1회 고정 시각 지정 (HH:MM, 미지정 시 --every 주기 사용)",
+    )
+    p_pair.add_argument(
+        "--no-schedule",
+        action="store_true",
+        help="페어링 시 정기 위키 동기화 예약 등록 건너뛰기",
+    )
 
-    p_sync = sub.add_parser("sync", parents=[common], help="인계 수신 + 하트비트 + 승인 발행 1회 실행")
-    p_sync.add_argument("--dry-run", action="store_true", help="실제 발행 없이 예정 목록만 확인")
+    p_sync = sub.add_parser("sync", parents=[common], help="인계 수신 + 하트비트 + 승인 발행 + 로컬 위키 동기화 1회 실행")
+    p_sync.add_argument("--dry-run", action="store_true", help="실제 발행·업로드 없이 예정 목록만 확인")
+    p_sync.add_argument("--vault", default=None, help="로컬 볼트 경로 지정")
+    p_sync.add_argument("--no-wiki", action="store_true", help="로컬 위키 동기화 건너뛰기")
     p_sync.add_argument(
         "--with-headless",
         action="store_true",
         help="위키 Q&A 및 리서치 헤드리스 작업 1회 처리 포함",
     )
 
+    p_wiki = sub.add_parser("sync-wiki", parents=[common], help="로컬 볼트(온보딩·회사·위키·보고서) 문서를 ilson.work LLM 위키로 동기화")
+    p_wiki.add_argument("--vault", default=None, help="로컬 볼트 경로 지정")
+    p_wiki.add_argument("--dry-run", action="store_true", help="실제 업로드 없이 동기화 대상 문서만 확인")
+    p_wiki.add_argument(
+        "--if-changed",
+        action="store_true",
+        help="직전 동기화 이후 변경된 .md 파일이 없으면 네트워크 호출 없이 즉시 종료",
+    )
+
+    p_sched = sub.add_parser(
+        "schedule-wiki",
+        parents=[common],
+        help="정기 자동 위키 동기화 예약 켜기/끄기/상태 확인 (기본 매 1시간마다, 변경 시 업로드)",
+    )
+    p_sched.add_argument(
+        "action",
+        nargs="?",
+        choices=("on", "off", "status"),
+        default="status",
+        help="예약 동작 (on|off|status, 기본: status)",
+    )
+    p_sched.add_argument(
+        "--every",
+        type=int,
+        default=DEFAULT_WIKI_SCHEDULE_MINUTES,
+        help="반복 주기(분, 기본: 60 = 1시간마다)",
+    )
+    p_sched.add_argument(
+        "--time",
+        default=None,
+        help="하루 1회 고정 시각으로 설정할 때 지정 (HH:MM, 예: 22:00)",
+    )
+    p_sched.add_argument("--vault", default=None, help="로컬 볼트 경로 지정")
+
     p_worker = sub.add_parser(
         "worker",
         parents=[common],
-        help="구독 CLI 헤드리스 워커 실행 (LLM 위키 Q&A · 리서치)",
+        help="구독 CLI 헤드리스 워커 실행 (LLM 위키 Q&A · 리서치 · 위키 자동 동기화)",
     )
     p_worker.add_argument("--once", action="store_true", help="1회 폴링 후 종료")
     p_worker.add_argument("--poll-interval", type=float, default=3.0, help="폴링 간격(초, 기본 3)")
     p_worker.add_argument("--max-jobs", type=int, default=0, help="최대 처리 작업 수 (0=무제한)")
+    p_worker.add_argument("--vault", default=None, help="로컬 볼트 경로 지정")
+    p_worker.add_argument("--no-wiki", action="store_true", help="로컬 위키 자동 동기화 비활성화")
 
     p_draft = sub.add_parser("submit-draft", parents=[common], help="결재함 초안(pending) 등록")
     p_draft.add_argument("--source-key", required=True, help="중복 방지용 고유 키")
@@ -3387,12 +4567,27 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", parents=[common], help="로컬 클라우드 연결 상태 확인")
 
+    sub.add_parser("heartbeat", parents=[common], help="클라우드 러너 하트비트 1회 전송")
+
+    p_publish = sub.add_parser("publish", parents=[common], help="승인된 SNS 게시물 발행 1회 실행")
+    p_publish.add_argument("--dry-run", action="store_true", help="실제 발행 없이 예정 목록만 확인")
+
     return parser
 
 
 def _print_human(command: str, result: dict[str, Any]) -> None:
     if command == "pair":
         print(f"클라우드 페어링 완료: company={result['company_id']} runner={result['runner_id']}")
+        ws = result.get("wiki_sync")
+        if isinstance(ws, dict) and ws.get("ok") and ws.get("synced"):
+            print(f"초기 위키 동기화 완료: {ws.get('synced', 0)}건 업로드")
+        sched = result.get("wiki_schedule")
+        if isinstance(sched, dict) and sched.get("enabled"):
+            label = sched.get("schedule_label") or _format_schedule_label(sched)
+            print(
+                f"{label} 자동 위키 동기화 예약 완료 "
+                f"(변경 시 자동 업로드 · 끄기: ilson cloud schedule-wiki off)"
+            )
     elif command == "status":
         if not result["paired"]:
             print("클라우드 연결: 미연결 (ilson cloud pair --code <코드>로 연결하세요)")
@@ -3403,6 +4598,31 @@ def _print_human(command: str, result: dict[str, Any]) -> None:
         for acc in accounts:
             print(f"  - {acc['platform']}: @{acc['username']} ({acc['state']})")
         print(f"로컬 발행 이력: {result.get('published_count', 0)}건")
+        ws = result.get("wiki_schedule")
+        if isinstance(ws, dict) and ws.get("enabled"):
+            label = ws.get("schedule_label") or _format_schedule_label(ws)
+            print(f"정기 위키 동기화: 켜짐 ({label}, 변경 시 자동)")
+        else:
+            print("정기 위키 동기화: 꺼짐 (켜기: ilson cloud schedule-wiki on)")
+    elif command == "schedule-wiki":
+        act = result.get("action")
+        if act == "on":
+            label = result.get("schedule_label") or _format_schedule_label(result)
+            print(
+                f"정기 위키 동기화 예약 완료: {label} (변경 시 자동 업로드, "
+                f"볼트 {result.get('vault')}, 대상 {result.get('target')})"
+            )
+        elif act == "off":
+            print(f"정기 위키 동기화 예약 해제 완료 ({result.get('target')})")
+        else:
+            if result.get("enabled"):
+                label = result.get("schedule_label") or _format_schedule_label(result)
+                print(
+                    f"정기 위키 동기화: 켜짐 ({label}, "
+                    f"볼트 {result.get('vault') or '기본'}, 대상 {result.get('target')})"
+                )
+            else:
+                print("정기 위키 동기화: 꺼짐 (켜기: ilson cloud schedule-wiki on)")
     elif command == "sync":
         h = result.get("handoffs", {})
         p = result.get("publishes", {})
@@ -3413,12 +4633,30 @@ def _print_human(command: str, result: dict[str, Any]) -> None:
             )
         else:
             headless = result.get("headless")
+            wiki = result.get("wiki")
             extra = ""
+            if isinstance(wiki, dict) and wiki.get("vault"):
+                extra += f", 위키 {wiki.get('synced', 0)}건"
             if isinstance(headless, dict):
-                extra = f", 헤드리스 {headless.get('processed', 0)}건"
+                extra += f", 헤드리스 {headless.get('processed', 0)}건"
             print(
                 f"동기화 완료: 인계 {h.get('claimed', 0)}건, "
                 f"발행 {len(p.get('published', []))}건, 오류 {len(p.get('errors', []))}건{extra}"
+            )
+    elif command == "sync-wiki":
+        if not result.get("vault"):
+            print("위키 동기화: 로컬 볼트 폴더를 찾지 못했습니다 (--vault로 경로 지정 가능).")
+        elif result.get("skipped_unchanged"):
+            print(f"위키 동기화: 변경된 문서 없음 (건너뜀 · 볼트 {result.get('vault')})")
+        elif result.get("dry_run"):
+            print(
+                f"위키 동기화(dry-run): 대상 {result.get('synced', 0)}건 "
+                f"(공간 {', '.join(result.get('spaces') or []) or '없음'}, 볼트 {result.get('vault')})"
+            )
+        else:
+            print(
+                f"위키 동기화 완료: {result.get('synced', 0)}건 업로드, "
+                f"건너뜀 {result.get('skipped', 0)}건 (공간 {', '.join(result.get('spaces') or []) or '없음'})"
             )
     elif command == "worker":
         print(
@@ -3427,6 +4665,24 @@ def _print_human(command: str, result: dict[str, Any]) -> None:
         )
     elif command == "submit-draft":
         print(f"결재 초안 등록 완료: source_key={result['source_key']} status={result['status']}")
+    elif command == "heartbeat":
+        print(
+            f"하트비트 전송 완료: last_beat_at={result['last_beat_at']} "
+            f"(연결 계정 {len(result.get('linked_accounts') or [])}개)"
+        )
+    elif command == "publish":
+        if result.get("locked"):
+            print("다른 발행 작업이 실행 중입니다 (잠금 활성).")
+        elif result.get("dry_run"):
+            print(
+                f"발행(dry-run) 확인 완료: 발행 예정 {len(result.get('would_publish', []))}건, "
+                f"건너뜀 {len(result.get('skipped', []))}건, 오류 {len(result.get('errors', []))}건"
+            )
+        else:
+            print(
+                f"발행 완료: 발행 {len(result.get('published', []))}건, "
+                f"건너뜀 {len(result.get('skipped', []))}건, 오류 {len(result.get('errors', []))}건"
+            )
 
 
 def main(
@@ -3439,7 +4695,7 @@ def main(
     parser = _build_parser()
     args = parser.parse_args(argv)
     as_json = bool(getattr(args, "json", False))
-    home = Path(args.home)
+    home = Path(getattr(args, "home", None) or _default_home())
 
     try:
         if args.command == "pair":
@@ -3450,7 +4706,32 @@ def main(
                 anon_key=args.anon_key,
                 http_send=http_send,
             )
+            if (
+                http_send is None
+                and not bool(getattr(args, "no_schedule", False))
+                and not _is_sandbox(home)
+            ):
+                vault_arg = getattr(args, "vault", None)
+                if vault_arg is not None or _resolve_vault_dir(home) is not None:
+                    try:
+                        result["wiki_sync"] = sync_wiki_to_cloud(home, vault=vault_arg)
+                    except CloudBridgeError:
+                        pass
+                try:
+                    result["wiki_schedule"] = schedule_wiki_sync(
+                        home,
+                        action="on",
+                        time_str=getattr(args, "schedule_time", None),
+                        interval_minutes=getattr(args, "every", DEFAULT_WIKI_SCHEDULE_MINUTES),
+                        vault=vault_arg,
+                    )
+                except CloudBridgeError as sched_err:
+                    result["wiki_schedule"] = {"ok": False, "enabled": False, "error": str(sched_err)}
         elif args.command == "sync":
+            want_wiki = not bool(getattr(args, "no_wiki", False)) and (
+                getattr(args, "vault", None) is not None
+                or _resolve_vault_dir(home) is not None
+            )
             result = sync_once(
                 home,
                 dry_run=bool(args.dry_run),
@@ -3458,8 +4739,30 @@ def main(
                 publisher=publisher,
                 process_headless=bool(getattr(args, "with_headless", False)),
                 cli_runner=cli_runner,
+                sync_wiki=want_wiki,
+                vault=getattr(args, "vault", None),
+            )
+        elif args.command == "sync-wiki":
+            result = sync_wiki_to_cloud(
+                home,
+                vault=getattr(args, "vault", None),
+                dry_run=bool(args.dry_run),
+                if_changed=bool(getattr(args, "if_changed", False)),
+                http_send=http_send,
+            )
+        elif args.command == "schedule-wiki":
+            result = schedule_wiki_sync(
+                home,
+                action=str(getattr(args, "action", "status")),
+                time_str=getattr(args, "time", None),
+                interval_minutes=getattr(args, "every", DEFAULT_WIKI_SCHEDULE_MINUTES),
+                vault=getattr(args, "vault", None),
             )
         elif args.command == "worker":
+            want_wiki = not bool(getattr(args, "no_wiki", False)) and (
+                getattr(args, "vault", None) is not None
+                or _resolve_vault_dir(home) is not None
+            )
             result = run_headless_worker_loop(
                 home,
                 once=bool(args.once),
@@ -3467,6 +4770,8 @@ def main(
                 max_jobs=int(args.max_jobs),
                 http_send=http_send,
                 cli_runner=cli_runner,
+                sync_wiki=want_wiki,
+                vault=getattr(args, "vault", None),
             )
         elif args.command == "submit-draft":
             result = submit_draft(
@@ -3483,6 +4788,25 @@ def main(
             )
         elif args.command == "status":
             result = get_status(home)
+        elif args.command == "heartbeat":
+            if _is_sandbox(home):
+                raise CloudBridgeError("샌드박스 환경에서는 클라우드 하트비트를 전송할 수 없습니다.")
+            cfg = _load_runner_config(home)
+            jwt = authenticate(cfg, http_send=http_send)
+            result = send_heartbeat(home, cfg, jwt, http_send=http_send)
+        elif args.command == "publish":
+            if _is_sandbox(home) and not args.dry_run:
+                raise CloudBridgeError("샌드박스 환경에서는 실제 SNS 발행을 실행할 수 없습니다.")
+            cfg = _load_runner_config(home)
+            jwt = authenticate(cfg, http_send=http_send)
+            result = dispatch_approved_publishes(
+                home,
+                cfg,
+                jwt,
+                http_send=http_send,
+                publisher=publisher,
+                dry_run=bool(args.dry_run),
+            )
         else:
             raise CloudBridgeError(f"알 수 없는 명령입니다: {args.command}")
     except CloudBridgeError as exc:

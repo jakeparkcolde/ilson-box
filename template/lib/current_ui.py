@@ -76,8 +76,16 @@ class CurrentUI:
             accounts.append(dict(row, health='ok' if connected else 'unknown',
                                  state=state, publishing=connected and row['id'] in selected,
                                  checked_at=row.get('checked_at'), expires_at=meta.get('expires_at')))
+        oauth_configured = []
+        for pf in ('threads', 'instagram', 'facebook'):
+            try:
+                self.oauth.config(pf)
+                oauth_configured.append(pf)
+            except WorkspaceError:
+                pass
         return {'binding': 'matched', 'accounts': accounts, 'registry': registry,
                 'connectable': ['threads', 'instagram', 'facebook'],
+                'oauth_configured': oauth_configured,
                 'connections': self.oauth.connections(), 'worker': 'recent' if self.work.publish_thread and self.work.publish_thread.is_alive() else 'unknown',
                 'last_cycle_at': None}
 
