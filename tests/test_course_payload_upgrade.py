@@ -1,8 +1,11 @@
 """Transactional known-source course upgrades, with student edits preserved."""
 import importlib.util
+import base64
+import gzip
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -17,6 +20,58 @@ from course_bundle import sources, target_path
 
 
 class CourseUpgradeTests(unittest.TestCase):
+    def public_course_bundle(self):
+        commit = 'cb5d1c0b8eecc9841d1c9edfd8b11bb8ef552e26'
+        exists = subprocess.run(['git', 'cat-file', '-e', commit + '^{commit}'], cwd=ROOT, capture_output=True)
+        if exists.returncode:
+            shallow = subprocess.check_output(['git', 'rev-parse', '--is-shallow-repository'], cwd=ROOT, text=True).strip()
+            if shallow == 'true':
+                self.skipTest('fixed public commit unavailable in shallow repository')
+            self.fail('fixed public commit unavailable in non-shallow repository')
+        installer = subprocess.check_output(['git', 'show', commit + ':course/install-windows.ps1'], cwd=ROOT, text=True)
+        match = re.search(r"(?m)^\$CoursePayload='([A-Za-z0-9+/=]+)'$", installer)
+        self.assertIsNotNone(match, 'public installer payload missing')
+        return json.loads(gzip.decompress(base64.b64decode(match.group(1))).decode('utf-8'))
+
+    def test_fixed_public_bundle_installs_wiki_runner_and_rolls_back_exactly(self):
+        old = self.public_course_bundle()
+        current = sources()
+        self.assertNotEqual(old['cloud_bridge.py'], current['cloud_bridge.py'])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / 'lib'; root.mkdir()
+            for name, text in old.items():
+                dest = target_path(root, name); dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(text.encode('utf-8'))
+            before = {name: target_path(root, name).read_bytes() if target_path(root, name).exists() else None
+                      for name in set(old) | set(current)}
+            backup = payload.install(root, current)
+            self.assertIsNotNone(backup)
+            for name, text in current.items():
+                self.assertEqual(target_path(root, name).read_bytes(), text.encode('utf-8'), name)
+            payload.rollback(root, backup)
+            for name, data in before.items():
+                dest = target_path(root, name)
+                self.assertEqual(dest.read_bytes() if dest.exists() else None, data, name)
+
+    def test_fixed_public_bundle_rejects_each_modified_helper_without_changes(self):
+        old = self.public_course_bundle()
+        for changed in ('cloud_bridge.py', 'install_payload.py'):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve() / 'lib'; root.mkdir()
+                for name, text in old.items():
+                    dest = target_path(root, name); dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(text.encode('utf-8'))
+                edited = target_path(root, changed)
+                edited.write_bytes(edited.read_bytes() + b'\n# student edit\n')
+                before = {str(p.relative_to(root.parent)): p.read_bytes()
+                          for p in root.parent.rglob('*') if p.is_file()}
+                with self.assertRaises(payload.Refusal) as refused:
+                    payload.install(root, sources())
+                self.assertEqual(refused.exception.code, 'HELPER_MODIFIED')
+                self.assertIn(changed, str(refused.exception))
+                self.assertEqual(before, {str(p.relative_to(root.parent)): p.read_bytes()
+                                          for p in root.parent.rglob('*') if p.is_file()})
+
     def test_baseline_and_public_versions_upgrade_and_rollback_exactly(self):
         for entry in (None,'course-legacy-ilson.py','course-skill-share-ilson.py'):
             with self.subTest(entry=entry),tempfile.TemporaryDirectory() as temp:

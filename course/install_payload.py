@@ -195,6 +195,9 @@ for _autosave in AUTOSAVE_FILES:
 # Exact origin/main (45bb4a6) bytes before enterprise wiki M2 CLI & MCP integration.
 KNOWN_HELPER_SHA256.setdefault('ilson.py', set()).add('390151248dff2910932a14932d305c39e29f55cfb2a00c412b5c4e020d1151a2')
 KNOWN_HELPER_SHA256.setdefault('install_payload.py', set()).add('1b83a4317da0ae528edce924ef290cb7e66f5c0deccacc9ef1663c3154ef9bfe')
+# Exact helper bytes shipped in the cb5d1c0 public installer payload.
+KNOWN_HELPER_SHA256.setdefault('cloud_bridge.py', set()).add('8464887234cea7a3a2f3007044cd57c9e3f12088299a38616b07fbb75e93e4ea')
+KNOWN_HELPER_SHA256.setdefault('install_payload.py', set()).add('572a51697212478aab8589f8c769d519d1b6b5de0bc74543d244fb3b9a491902')
 WIKI_FILES = {
     'wiki_client.py',
     'wiki_mcp.py',
