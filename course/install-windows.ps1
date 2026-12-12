@@ -377,9 +377,11 @@ function Main {
     Stop-IlsonStep 'preflight.platform'
     if ($DryRun) { Write-Output (K '66qo7J2YIOyLpO2WiTog7ISk7LmY7ZWY6rGw64KYIO2MjOydvOydhCDrp4zrk6Tsp4Ag7JWK7Iq164uI64ukLg==') }
     Start-IlsonStep 'tools.claude'
+    $claudeFailureReason = 'EXECUTE_FAILED'
     try {
         $c = Find-Claude
         if ($c) {
+            $claudeFailureReason = 'VERIFY_FAILED'
             $claudeProbe = Invoke-IlsonCourseNative $c.Source @('--version')
             if ($claudeProbe.ExitCode -ne 0) { throw 'VERIFY_FAILED' }
             $statuses.Claude = (K '7J2066+4IOyeiOydjA==')
@@ -390,19 +392,35 @@ function Main {
             $official = $script:DiagUtf8.GetString((Get-IlsonDownload 'https://claude.ai/install.ps1' 'tools.claude.download'))
             Start-IlsonStep 'tools.claude.execute'
             $global:LASTEXITCODE=0
-            & ([ScriptBlock]::Create($official))
+            # A vendor 'exit' must return its code here, including in a pasted installer.
+            # A module is an exit boundary in the same process, so PATH changes survive.
+            New-Module -ReturnResult -ScriptBlock {
+                param($source)
+                $ErrorActionPreference = 'Stop'
+                & ([ScriptBlock]::Create($source))
+            } -ArgumentList $official
             $nativeCode=$LASTEXITCODE
             if ($nativeCode -ne 0) { Stop-IlsonStep 'tools.claude.execute' 'failed' 'EXECUTE_FAILED' $true $nativeCode 'native'; throw 'EXECUTE_FAILED' }
             Stop-IlsonStep 'tools.claude.execute' 'ok' 'OK' $true $nativeCode 'native'
-            $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+            $paths = @($env:Path -split ';' | Where-Object { $_ })
+            $registered = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+            foreach ($entry in $registered -split ';') {
+                if ($entry -and $entry -notin $paths) { $paths += $entry }
+            }
+            $env:Path = $paths -join ';'
+            $claudeFailureReason = 'VERIFY_FAILED'
             $c = Find-Claude
+            if ($c -and (Invoke-IlsonCourseNative $c.Source @('--version')).ExitCode -ne 0) { throw 'VERIFY_FAILED' }
             if ($c) { $statuses.Claude = (K '7ISk7LmY65Co') } else { throw (K '7ISk7LmYIOqysOqzvOulvCDssL7sp4Ag66q77ZaI7Iq164uI64ukLiDsg4ggUG93ZXJTaGVsbOydhCDsl7TslrQgY2xhdWRl66W8IO2ZleyduO2VmOyEuOyalC4=') }
         }
         Stop-IlsonStep 'tools.claude' $(if ($DryRun) {'skipped-with-reason'} else {'ok'}) $(if ($DryRun) {'DRY_RUN'} else {'REUSED_VERIFIED'})
     } catch {
         if ($script:DiagActive -eq 'tools.claude.execute') {Stop-IlsonStep 'tools.claude.execute' 'failed' 'EXECUTE_FAILED' $true $null 'exception'}
         elseif ($script:DiagLastDownloadFailed) {Start-IlsonStep 'tools.claude.execute'; Stop-IlsonStep 'tools.claude.execute' 'skipped-with-reason' 'DEPENDENCY_FAILED'}
-        Stop-IlsonStep 'tools.claude' 'failed' 'EXECUTE_FAILED'; $statuses.Claude = (K '7Iuk7Yyo'); Write-Output ('Claude: ' + 'DETAIL_SUPPRESSED') }
+        Stop-IlsonStep 'tools.claude' 'failed' $claudeFailureReason
+        $statuses.Claude = (K '7Iuk7Yyo')
+        Write-Output 'Claude: DETAIL_SUPPRESSED'
+    }
     Start-IlsonStep 'apps.herdr'
     try {
         $herdr = Install-HerdrCourse $DryRun $arch
@@ -436,7 +454,7 @@ function Main {
             Start-IlsonStep 'tools.vendor.execute'
             $proc = Start-Process -FilePath $tmp -ArgumentList '/S','/currentuser' -PassThru -Wait
             Stop-IlsonStep 'tools.vendor.execute' $(if ($proc.ExitCode -eq 0) {'ok'} else {'failed'}) $(if ($proc.ExitCode -eq 0) {'OK'} else {'EXECUTE_FAILED'}) $true $proc.ExitCode 'native'
-            if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $obsPath -PathType Leaf)) { throw (K '7ISk7LmYIOqysOqzvOulvCDtmZXsnbjtlZjsp4Ag66q77ZaI7Iq164uI64ukLg==') }
+            if ($proc.ExitCode -ne 0 -or -not ($obsPaths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })) { throw (K '7ISk7LmYIOqysOqzvOulvCDtmZXsnbjtlZjsp4Ag66q77ZaI7Iq164uI64ukLg==') }
             $statuses.Obsidian = (K '7ISk7LmY65Co')
         }
         Stop-IlsonStep 'apps.obsidian' $(if ($DryRun) {'skipped-with-reason'} else {'ok'}) $(if ($DryRun) {'DRY_RUN'} else {'REUSED_VERIFIED'})
