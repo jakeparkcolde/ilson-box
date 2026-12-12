@@ -410,8 +410,8 @@ function Main {
             $env:Path = $paths -join ';'
             $claudeFailureReason = 'VERIFY_FAILED'
             $c = Find-Claude
-            if (-not $c -or (Invoke-IlsonCourseNative $c.Source @('--version')).ExitCode -ne 0) { throw 'VERIFY_FAILED' }
-            $statuses.Claude = (K '7ISk7LmY65Co')
+            if ($c -and (Invoke-IlsonCourseNative $c.Source @('--version')).ExitCode -ne 0) { throw 'VERIFY_FAILED' }
+            if ($c) { $statuses.Claude = (K '7ISk7LmY65Co') } else { throw (K '7ISk7LmYIOqysOqzvOulvCDssL7sp4Ag66q77ZaI7Iq164uI64ukLiDsg4ggUG93ZXJTaGVsbOydhCDsl7TslrQgY2xhdWRl66W8IO2ZleyduO2VmOyEuOyalC4=') }
         }
         Stop-IlsonStep 'tools.claude' $(if ($DryRun) {'skipped-with-reason'} else {'ok'}) $(if ($DryRun) {'DRY_RUN'} else {'REUSED_VERIFIED'})
     } catch {
