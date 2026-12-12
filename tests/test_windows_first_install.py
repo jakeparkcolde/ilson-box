@@ -54,6 +54,7 @@ function Find-Claude {
 }
 function Invoke-IlsonCourseNative($exe, $arguments) {
     if ($exe -ne 'fixture-cli' -or ($arguments -join ' ') -ne '--version') { throw 'bad probe' }
+    if ($env:FIXTURE_PROBE -eq 'throw') { throw 'fixture probe detail' }
     return [pscustomobject]@{ ExitCode=[int]$env:FIXTURE_PROBE; Output=@('fixture version') }
 }
 """
@@ -114,6 +115,11 @@ class FirstInstallTests(unittest.TestCase):
         self.assertIn('event=tools.claude.execute,failed,EXECUTE_FAILED,7', lines)
         self.assertIn('event=tools.claude,failed,EXECUTE_FAILED,', lines)
 
+    def test_vendor_exception_stays_an_execution_failure(self):
+        lines = self.claude("throw 'VERIFY_FAILED'", 'user-tools')
+        self.assertIn('event=tools.claude.execute,failed,EXECUTE_FAILED,', lines)
+        self.assertIn('event=tools.claude,failed,EXECUTE_FAILED,', lines)
+
     def test_refresh_keeps_process_only_paths_and_adds_persisted_paths_once(self):
         lines = self.claude('return', 'vendor-session')
         self.assertIn('path=course-session;vendor-session;machine-tools;user-tools', lines)
@@ -121,7 +127,26 @@ class FirstInstallTests(unittest.TestCase):
 
     def test_newly_discovered_cli_must_pass_the_version_probe(self):
         lines = self.claude('return', 'user-tools', probe=8)
-        self.assertIn('event=tools.claude,failed,EXECUTE_FAILED,', lines)
+        self.assertIn('event=tools.claude.execute,ok,OK,0', lines)
+        self.assertIn('event=tools.claude,failed,VERIFY_FAILED,', lines)
+
+    def test_existing_cli_must_pass_the_version_probe(self):
+        lines = self.claude('return', 'course-session', probe=8)
+        self.assertIn('event=tools.claude,failed,VERIFY_FAILED,', lines)
+        self.assertFalse(any(line.startswith('event=tools.claude.execute,') for line in lines))
+
+    def test_cli_probe_exception_is_suppressed_and_recorded_as_verification_failure(self):
+        for location in ('course-session', 'user-tools'):
+            with self.subTest(location=location):
+                lines = self.claude('return', location, probe='throw')
+                self.assertIn('event=tools.claude,failed,VERIFY_FAILED,', lines)
+                self.assertIn('Claude: DETAIL_SUPPRESSED', lines)
+                self.assertNotIn('fixture probe detail', '\n'.join(lines))
+
+    def test_cli_missing_after_vendor_success_is_a_verification_failure(self):
+        lines = self.claude('return', 'missing')
+        self.assertIn('event=tools.claude.execute,ok,OK,0', lines)
+        self.assertIn('event=tools.claude,failed,VERIFY_FAILED,', lines)
 
     def obsidian(self, relative=None, exit_code=0):
         return self.run_stage(OBSIDIAN_FIXTURE + OBSIDIAN,

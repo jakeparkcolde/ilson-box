@@ -377,9 +377,11 @@ function Main {
     Stop-IlsonStep 'preflight.platform'
     if ($DryRun) { Write-Output (K '66qo7J2YIOyLpO2WiTog7ISk7LmY7ZWY6rGw64KYIO2MjOydvOydhCDrp4zrk6Tsp4Ag7JWK7Iq164uI64ukLg==') }
     Start-IlsonStep 'tools.claude'
+    $claudeFailureReason = 'EXECUTE_FAILED'
     try {
         $c = Find-Claude
         if ($c) {
+            $claudeFailureReason = 'VERIFY_FAILED'
             $claudeProbe = Invoke-IlsonCourseNative $c.Source @('--version')
             if ($claudeProbe.ExitCode -ne 0) { throw 'VERIFY_FAILED' }
             $statuses.Claude = (K '7J2066+4IOyeiOydjA==')
@@ -406,15 +408,19 @@ function Main {
                 if ($entry -and $entry -notin $paths) { $paths += $entry }
             }
             $env:Path = $paths -join ';'
+            $claudeFailureReason = 'VERIFY_FAILED'
             $c = Find-Claude
-            if ($c -and (Invoke-IlsonCourseNative $c.Source @('--version')).ExitCode -ne 0) { throw 'VERIFY_FAILED' }
-            if ($c) { $statuses.Claude = (K '7ISk7LmY65Co') } else { throw (K '7ISk7LmYIOqysOqzvOulvCDssL7sp4Ag66q77ZaI7Iq164uI64ukLiDsg4ggUG93ZXJTaGVsbOydhCDsl7TslrQgY2xhdWRl66W8IO2ZleyduO2VmOyEuOyalC4=') }
+            if (-not $c -or (Invoke-IlsonCourseNative $c.Source @('--version')).ExitCode -ne 0) { throw 'VERIFY_FAILED' }
+            $statuses.Claude = (K '7ISk7LmY65Co')
         }
         Stop-IlsonStep 'tools.claude' $(if ($DryRun) {'skipped-with-reason'} else {'ok'}) $(if ($DryRun) {'DRY_RUN'} else {'REUSED_VERIFIED'})
     } catch {
         if ($script:DiagActive -eq 'tools.claude.execute') {Stop-IlsonStep 'tools.claude.execute' 'failed' 'EXECUTE_FAILED' $true $null 'exception'}
         elseif ($script:DiagLastDownloadFailed) {Start-IlsonStep 'tools.claude.execute'; Stop-IlsonStep 'tools.claude.execute' 'skipped-with-reason' 'DEPENDENCY_FAILED'}
-        Stop-IlsonStep 'tools.claude' 'failed' 'EXECUTE_FAILED'; $statuses.Claude = (K '7Iuk7Yyo'); Write-Output ('Claude: ' + 'DETAIL_SUPPRESSED') }
+        Stop-IlsonStep 'tools.claude' 'failed' $claudeFailureReason
+        $statuses.Claude = (K '7Iuk7Yyo')
+        Write-Output 'Claude: DETAIL_SUPPRESSED'
+    }
     Start-IlsonStep 'apps.herdr'
     try {
         $herdr = Install-HerdrCourse $DryRun $arch
