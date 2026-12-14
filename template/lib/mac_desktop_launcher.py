@@ -33,17 +33,28 @@ OSASCRIPT = "/usr/bin/osascript"
 CODESIGN = "/usr/bin/codesign"
 BASH = "/bin/bash"
 SYSTEM_PYTHON = "/usr/bin/python3"
+HOMEBREW_ARM_PYTHON = "/opt/homebrew/bin/python3"
+HOMEBREW_INTEL_PYTHON = "/usr/local/bin/python3"
+STABLE_PYTHON_CANDIDATES = (HOMEBREW_ARM_PYTHON, HOMEBREW_INTEL_PYTHON)
 DEFAULT_SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+DEFAULT_CLI_PATH_TAIL = (
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+)
 
 ALLOWED_ACTIONS = ("open", "onboard", "start", "doctor", "update", "license")
 
 ACTION_LABELS = {
-    "open": "업무 화면 열기 (ilson open)",
-    "onboard": "Claude 로그인 · 회사 소개 (터미널 열기)",
-    "start": "예약 업무 시작 (ilson start)",
-    "doctor": "문제 해결 · 설치 진단 (doctor --install)",
-    "update": "업데이트 (ilson update)",
-    "license": "라이선스 등록 (시리얼 입력)",
+    "open": "업무 화면 열기",
+    "onboard": "Claude 로그인 · 회사 소개",
+    "start": "예약 업무 시작",
+    "doctor": "문제 해결 · 설치 진단",
+    "update": "업데이트",
+    "license": "라이선스 등록",
 }
 
 LABEL_TO_ACTION = {label: action for action, label in ACTION_LABELS.items()}
@@ -92,7 +103,11 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def sanitize_output(text: str, redact: tuple[str, ...] = ()) -> str:
+def sanitize_output(
+    text: str,
+    redact: tuple[str, ...] = (),
+    max_length: int | None = MAX_DIALOG_OUTPUT,
+) -> str:
     cleaned = ANSI_ESCAPE_RE.sub("", text or "")
     for secret in redact:
         if secret:
@@ -102,8 +117,8 @@ def sanitize_output(text: str, redact: tuple[str, ...] = ()) -> str:
                 cleaned = cleaned.replace(stripped, "[REDACTED]")
     lines = [line.rstrip() for line in cleaned.splitlines() if line.strip()]
     joined = "\n".join(lines).strip()
-    if len(joined) > MAX_DIALOG_OUTPUT:
-        return joined[: MAX_DIALOG_OUTPUT - 3].rstrip() + "..."
+    if max_length is not None and len(joined) > max_length:
+        return joined[: max_length - 3].rstrip() + "..."
     return joined
 
 
@@ -111,20 +126,57 @@ def is_sandbox_box(box_home: Path) -> bool:
     return (box_home / "state" / "sandbox").exists()
 
 
+def _is_cellar_python_path(path_str: str) -> bool:
+    return "/Cellar/python" in path_str or "/Frameworks/Python.framework/" in path_str
+
+
 def resolve_python_path(preferred: str | None = None) -> str:
-    candidates = []
+    candidates: list[str] = []
     if preferred:
-        candidates.append(preferred)
+        candidates.append(os.path.abspath(preferred) if preferred.startswith("/") else preferred)
+    candidates.extend(STABLE_PYTHON_CANDIDATES)
     if sys.executable:
-        candidates.append(os.path.realpath(sys.executable))
+        abs_exec = os.path.abspath(sys.executable)
+        if not _is_cellar_python_path(abs_exec):
+            candidates.append(abs_exec)
+    candidates.append(SYSTEM_PYTHON)
+    if sys.executable:
         candidates.append(os.path.abspath(sys.executable))
-    candidates.extend([SYSTEM_PYTHON, "/opt/homebrew/bin/python3", "/usr/local/bin/python3"])
     for cand in candidates:
         if not cand or not cand.startswith("/"):
             continue
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return validate_safe_abs_path(cand, "Python 경로")
     return SYSTEM_PYTHON
+
+
+def _is_safe_path_entry(path_str: str) -> bool:
+    if not path_str or not path_str.startswith("/"):
+        return False
+    if ":" in path_str:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path_str):
+        return False
+    return True
+
+
+def build_command_path(user_home: Path, cli_path: Path) -> str:
+    entries: list[str] = []
+    for candidate in (user_home / ".local" / "bin", cli_path.parent):
+        cand_str = os.path.abspath(str(candidate))
+        if not _is_safe_path_entry(cand_str):
+            continue
+        try:
+            if candidate.is_symlink():
+                continue
+        except OSError:
+            continue
+        if cand_str not in entries:
+            entries.append(cand_str)
+    for sys_dir in DEFAULT_CLI_PATH_TAIL:
+        if sys_dir not in entries:
+            entries.append(sys_dir)
+    return ":".join(entries)
 
 
 def resolve_claude_path(user_home: Path, cli_path: Path) -> str | None:
@@ -263,6 +315,14 @@ def build_applet_source(
     ):
         validate_safe_abs_path(value, label)
 
+    runtime_pythons: list[str] = []
+    if python_path != SYSTEM_PYTHON:
+        runtime_pythons.append(python_path)
+    for cand in (HOMEBREW_ARM_PYTHON, HOMEBREW_INTEL_PYTHON, SYSTEM_PYTHON):
+        if cand not in runtime_pythons:
+            runtime_pythons.append(cand)
+    python_candidates_expr = "{" + ", ".join(applescript_string(p) for p in runtime_pythons) + "}"
+
     return "\n".join(
         [
             'use framework "AppKit"',
@@ -271,7 +331,7 @@ def build_applet_source(
             f'property ilsonManagedBy : {applescript_string(MANAGED_BY)}',
             f"property ilsonLauncherVersion : {LAUNCHER_VERSION}",
             f"property ilsonPythonPath : {applescript_string(python_path)}",
-            f"property ilsonFallbackPythonPath : {applescript_string(SYSTEM_PYTHON)}",
+            f"property ilsonPythonCandidates : {python_candidates_expr}",
             f"property ilsonHelperPath : {applescript_string(helper_path)}",
             f"property ilsonFallbackHelperPath : {applescript_string(fallback_helper_path)}",
             f"property ilsonCliPath : {applescript_string(cli_path)}",
@@ -287,14 +347,17 @@ def build_applet_source(
             "        end if",
             "    end try",
             "",
-            "    set pyBin to ilsonPythonPath",
-            "    if not (my pathExists(pyBin)) then",
-            "        if my pathExists(ilsonFallbackPythonPath) then",
-            "            set pyBin to ilsonFallbackPythonPath",
-            "        else",
-            '            display alert "일손을 열 수 없습니다" message "Python 실행 파일을 찾지 못했습니다. 일손 설치 상태를 확인해 주세요." as warning buttons {"닫기"} default button "닫기"',
-            "            return",
+            '    set pyBin to ""',
+            "    repeat with candPy in ilsonPythonCandidates",
+            "        set candPath to contents of candPy",
+            "        if my isExecutable(candPath) then",
+            "            set pyBin to candPath",
+            "            exit repeat",
             "        end if",
+            "    end repeat",
+            '    if pyBin is "" then',
+            '        display alert "일손을 열 수 없습니다" message "Python 실행 파일을 찾지 못했습니다. 일손 설치 상태를 확인해 주세요." as warning buttons {"닫기"} default button "닫기"',
+            "        return",
             "    end if",
             "",
             "    set helperScript to ilsonHelperPath",
@@ -330,6 +393,15 @@ def build_applet_source(
             "        return false",
             "    end try",
             "end pathExists",
+            "",
+            "on isExecutable(posixPath)",
+            "    try",
+            "        set fm to current application's NSFileManager's defaultManager()",
+            "        return (fm's isExecutableFileAtPath:posixPath) as boolean",
+            "    on error",
+            "        return false",
+            "    end try",
+            "end isExecutable",
             "",
         ]
     )
@@ -661,6 +733,130 @@ def next_step_for_failure(action: str) -> str:
     return hints.get(action, "다음 조치: 상태를 확인한 뒤 다시 시도하세요.")
 
 
+def _extract_json_object(text: str) -> dict | None:
+    if not text or "{" not in text:
+        return None
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx == -1:
+            return None
+        try:
+            obj, _ = decoder.raw_decode(text, idx)
+        except ValueError:
+            pos = idx + 1
+            continue
+        if isinstance(obj, dict):
+            return obj
+        pos = idx + 1
+
+
+def _format_failure_item(item: object) -> str:
+    if isinstance(item, dict):
+        parts = []
+        step = item.get("step") or item.get("name") or item.get("id")
+        reason = item.get("message") or item.get("reason") or item.get("error") or item.get("code")
+        if step:
+            parts.append(str(step))
+        if reason:
+            parts.append(str(reason))
+        if parts:
+            return " - ".join(parts)
+        return "세부 오류 기록 있음"
+    if isinstance(item, str) and item.strip():
+        return item.strip()
+    return ""
+
+
+def _describe_current_detection(current_raw: object) -> str:
+    current = str(current_raw or "").strip().lower()
+    if current in ("ok", "pass", "passed", "confirmed", "found", "ready", "available"):
+        return "확인됨"
+    if current in ("fail", "failed", "missing", "error"):
+        return "찾지 못함"
+    return "미확인"
+
+
+def format_doctor_result(rc: int, output: str) -> tuple[str, str, str]:
+    """Translate raw `ilson doctor --install` output into concise Korean UI copy.
+
+    Returns `(kind, title, message)` where `kind` is one of `"ok"`, `"unrecorded"`, or `"error"`.
+    """
+    data = _extract_json_object(output)
+    if data is None:
+        if rc == 0:
+            summary = sanitize_output(output) or "설치 진단에서 문제가 발견되지 않았습니다."
+            return "ok", "설치 진단 결과", summary
+        detail = sanitize_output(output) or "설치 진단에서 확인이 필요한 항목이 발견되었습니다."
+        return "error", "설치 진단 실패", f"{detail}\n\n{next_step_for_failure('doctor')}"
+
+    run_id = data.get("run_id")
+    status = str(data.get("status") or "").strip().lower()
+    log_status = str(data.get("log_status") or "").strip().lower()
+    first_failure = data.get("first_failure")
+    steps = data.get("steps") if isinstance(data.get("steps"), dict) else {}
+    current_ko = _describe_current_detection(data.get("current"))
+    vault_exists = data.get("vault_exists")
+
+    failed_steps: list[str] = []
+    for step_name, step_val in steps.items():
+        if isinstance(step_val, dict):
+            st_state = str(step_val.get("status") or step_val.get("result") or "").strip().lower()
+            if st_state in ("fail", "failed", "error", "interrupted"):
+                failed_steps.append(str(step_name))
+        elif isinstance(step_val, str) and step_val.strip().lower() in ("fail", "failed", "error", "interrupted"):
+            failed_steps.append(str(step_name))
+
+    is_unrecorded = (
+        rc != 0
+        and not run_id
+        and not first_failure
+        and not failed_steps
+        and not steps
+        and log_status in ("ok", "missing", "not_found", "empty", "")
+    )
+    if is_unrecorded:
+        info_lines = [
+            "아직 기록된 설치 진단 내역이 없습니다.",
+            f"• 현재 환경 ilson 명령: {current_ko}",
+        ]
+        if isinstance(vault_exists, bool):
+            info_lines.append(f"• 일손 작업 폴더: {'확인됨' if vault_exists else '없음'}")
+        head = sanitize_output("\n".join(info_lines))
+        next_step = "다음 조치: 설치가 아직 끝나지 않았다면 초기 설정을 먼저 마친 뒤 다시 진단해 주세요."
+        return "unrecorded", "설치 진단 기록 없음", f"{head}\n\n{next_step}"
+
+    if rc == 0 and not first_failure and not failed_steps:
+        info_lines = [
+            "설치 진단 결과: 정상입니다.",
+            f"• 현재 환경 ilson 명령: {current_ko}",
+        ]
+        if isinstance(vault_exists, bool):
+            info_lines.append(f"• 일손 작업 폴더: {'확인됨' if vault_exists else '없음'}")
+        info_lines.append("문제가 발견되지 않았습니다.")
+        return "ok", "설치 진단 결과", sanitize_output("\n".join(info_lines))
+
+    if log_status in ("corrupt", "invalid", "error"):
+        headline = "설치 진단 기록을 읽지 못했습니다."
+    elif status == "interrupted":
+        headline = "설치 과정이 중간에 중단된 기록이 있습니다."
+    else:
+        headline = "설치 진단에서 문제가 발견되었습니다."
+
+    err_lines = [headline]
+    failure_text = _format_failure_item(first_failure)
+    if failure_text:
+        err_lines.append(f"• 주요 원인: {failure_text}")
+    if failed_steps:
+        err_lines.append(f"• 실패 항목: {', '.join(failed_steps[:5])}")
+    err_lines.append(f"• 현재 환경 ilson 명령: {current_ko}")
+    if isinstance(vault_exists, bool):
+        err_lines.append(f"• 일손 작업 폴더: {'확인됨' if vault_exists else '없음'}")
+    head = sanitize_output("\n".join(err_lines))
+    return "error", "설치 진단 실패", f"{head}\n\n{next_step_for_failure('doctor')}"
+
+
 class AppleScriptUI:
     """Native macOS dialog driver via `/usr/bin/osascript -` (stdin only, no System Events)."""
 
@@ -839,7 +1035,7 @@ class CommandRunner:
         env = {
             "HOME": str(user_home),
             "ILSON_HOME": str(box_home),
-            "PATH": DEFAULT_SYSTEM_PATH,
+            "PATH": build_command_path(user_home, cli_path),
             "LANG": "ko_KR.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
@@ -859,7 +1055,8 @@ class CommandRunner:
 
         redact = (stdin_text,) if stdin_text else ()
         combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
-        return proc.returncode, sanitize_output(combined, redact=redact)
+        max_len = 16384 if action == "doctor" else MAX_DIALOG_OUTPUT
+        return proc.returncode, sanitize_output(combined, redact=redact, max_length=max_len)
 
 
 class LauncherController:
@@ -918,7 +1115,7 @@ class LauncherController:
                 continue
             if choice == "설정·도구 열기":
                 return self._run_menu_loop()
-            return 1
+            return 0
 
     def _run_menu_loop(self) -> int:
         while True:
@@ -1041,19 +1238,28 @@ class LauncherController:
     def _handle_doctor(self) -> bool:
         while True:
             rc, output = self.runner.run_cli(self.cli_path, self.box_home, self.user_home, "doctor")
-            if rc == 0:
-                summary = output or "설치 진단에서 문제가 발견되지 않았습니다."
+            kind, title, message = format_doctor_result(rc, output)
+            if kind == "ok":
                 choice = self.ui.show_info(
-                    "설치 진단 결과",
-                    summary,
+                    title,
+                    message,
                     ["닫기", "메뉴로"],
                     "메뉴로",
                 )
                 return choice == "메뉴로"
-            detail = output or "설치 진단에서 확인이 필요한 항목이 발견되었습니다."
+            if kind == "unrecorded":
+                choice = self.ui.show_info(
+                    title,
+                    message,
+                    ["닫기", "메뉴로", "다시 시도"],
+                    "메뉴로",
+                )
+                if choice == "다시 시도":
+                    continue
+                return choice == "메뉴로"
             choice = self.ui.show_error(
-                "설치 진단 확인 필요",
-                f"{detail}\n\n{next_step_for_failure('doctor')}",
+                title,
+                message,
                 allow_settings=False,
             )
             if choice == "다시 시도":

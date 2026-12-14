@@ -625,6 +625,187 @@ class MacDesktopLauncherTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_direct_open_failure_close_returns_zero_and_unhandled_error_returns_nonzero(self):
+        home = self.base / "direct-close-home"
+        box = home / "ilson"
+        cli = self._prepare_box(home, box, ready=True)
+
+        # Already-notified direct-open failure closed with "닫기" returns 0 so main.scpt does not alert twice.
+        ui_close = FakeUI(error_choices=["닫기"])
+        runner_close = RecordingRunner([(1, "일시적 포트 오류")])
+        ctrl_close = mdl.LauncherController(
+            box_home=box, cli_path=cli, user_home=home, ui=ui_close, runner=runner_close
+        )
+        self.assertEqual(ctrl_close.run(mode="launch"), 0)
+        self.assertEqual([e[0] for e in ui_close.events], ["show_error"])
+
+        # Unhandled LauncherError still returns non-zero so main.scpt reports genuine failures.
+        rc_unhandled = mdl.main(
+            ["run", "--dry-run", "--home", "/tmp/bad\npath", "--cli", str(cli), "--user-home", str(home)]
+        )
+        self.assertNotEqual(rc_unhandled, 0)
+
+    def test_python_path_avoids_cellar_and_applet_checks_homebrew_before_system(self):
+        resolved = mdl.resolve_python_path()
+        self.assertNotIn("/Cellar/", resolved)
+        self.assertNotIn("/Frameworks/Python.framework/", resolved)
+        if os.path.isfile("/opt/homebrew/bin/python3") and os.access("/opt/homebrew/bin/python3", os.X_OK):
+            self.assertEqual(resolved, "/opt/homebrew/bin/python3")
+
+        custom_py = write_exec_script(self.base / "custom-bin" / "python3", "#!/bin/sh\nexit 0\n")
+        self.assertEqual(mdl.resolve_python_path(str(custom_py)), str(custom_py))
+
+        home = self.base / "py-fallback-home"
+        box = home / "ilson"
+        cli = self._prepare_box(home, box, ready=False)
+
+        # Even if built with /usr/bin/python3, applet runtime checks Homebrew paths before /usr/bin/python3.
+        sys_src = mdl.build_applet_source(
+            python_path="/usr/bin/python3",
+            helper_path=str(box / "lib" / "mac_desktop_launcher.py"),
+            fallback_helper_path=str(cli.parent / "template" / "lib" / "mac_desktop_launcher.py"),
+            cli_path=str(cli),
+            box_home=str(box),
+            user_home=str(home),
+        )
+        hb_arm_pos = sys_src.find('"/opt/homebrew/bin/python3"')
+        hb_intel_pos = sys_src.find('"/usr/local/bin/python3"')
+        sys_pos = sys_src.find('"/usr/bin/python3"', hb_arm_pos)
+        self.assertTrue(0 <= hb_arm_pos < hb_intel_pos < sys_pos)
+
+        # If preferred Python disappears (e.g. removed Cellar path), compiled applet falls back to Homebrew and runs.
+        stale_src = mdl.build_applet_source(
+            python_path="/nonexistent/Cellar/python@3.15/3.15.2/bin/python3.15",
+            helper_path=str(box / "lib" / "mac_desktop_launcher.py"),
+            fallback_helper_path=str(cli.parent / "template" / "lib" / "mac_desktop_launcher.py"),
+            cli_path=str(cli),
+            box_home=str(box),
+            user_home=str(home),
+        )
+        src_path = self.base / "stale-py.applescript"
+        scpt_path = self.base / "stale-py.scpt"
+        src_path.write_text(stale_src, encoding="utf-8")
+        comp = subprocess.run(
+            ["/usr/bin/osacompile", "-o", str(scpt_path), str(src_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(comp.returncode, 0, comp.stderr)
+        run_res = subprocess.run(
+            ["/usr/bin/osascript", str(scpt_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={"PATH": "", "ILSON_LAUNCHER_DRY_RUN": "1"},
+        )
+        self.assertEqual(run_res.returncode, 0, run_res.stderr)
+        self.assertEqual(json.loads(run_res.stdout.strip())["resolved_route"], "settings_menu")
+
+    def test_doctor_path_and_korean_formatting_distinguish_unrecorded_vs_failure(self):
+        home = self.base / "doctor-home"
+        box = home / "ilson"
+        cli = self._prepare_box(home, box, ready=False)
+        local_bin = home / ".local" / "bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        write_exec_script(local_bin / "ilson", "#!/bin/bash\necho ok\n")
+
+        cmd_path = mdl.build_command_path(home, cli)
+        parts = cmd_path.split(":")
+        self.assertIn(str(local_bin), parts)
+        self.assertIn(str(cli.parent), parts)
+        self.assertIn("/opt/homebrew/bin", parts)
+        self.assertIn("/usr/local/bin", parts)
+        self.assertIn("/usr/bin", parts)
+
+        # Symlinked user .local/bin must be skipped for PATH safety.
+        sym_home = self.base / "sym-home"
+        (sym_home / ".local").mkdir(parents=True, exist_ok=True)
+        real_bin = self.base / "outside-bin"
+        real_bin.mkdir(parents=True, exist_ok=True)
+        (sym_home / ".local" / "bin").symlink_to(real_bin)
+        sym_path_parts = mdl.build_command_path(sym_home, cli).split(":")
+        self.assertNotIn(str(sym_home / ".local" / "bin"), sym_path_parts)
+
+        # Real offline doctor --install against empty synthetic home -> unrecorded, no raw JSON shown.
+        rc_real, out_real = mdl.CommandRunner().run_cli(ROOT / "ilson", box, home, "doctor")
+        kind_real, title_real, msg_real = mdl.format_doctor_result(rc_real, out_real)
+        self.assertEqual(kind_real, "unrecorded")
+        self.assertEqual(title_real, "설치 진단 기록 없음")
+        self.assertNotIn('"run_id"', msg_real)
+        self.assertNotIn("{", msg_real)
+        self.assertIn("다음 조치:", msg_real)
+
+        # Explicit failure JSON -> classified as error, no raw JSON, shows Korean cause and next step.
+        fail_payload = (
+            "일손 설치 점검 · full-mac · ILSON-DIAG-1\n"
+            + json.dumps(
+                {
+                    "run_id": "20261214-001",
+                    "status": "failed",
+                    "log_status": "ok",
+                    "exit_code": 1,
+                    "first_failure": {"step": "claude", "message": "로그인 확인 필요"},
+                    "current": "ok",
+                    "vault_exists": True,
+                    "steps": {"claude": {"status": "failed"}},
+                },
+                ensure_ascii=False,
+            )
+        )
+        kind_fail, title_fail, msg_fail = mdl.format_doctor_result(1, fail_payload)
+        self.assertEqual(kind_fail, "error")
+        self.assertEqual(title_fail, "설치 진단 실패")
+        self.assertNotIn('"run_id"', msg_fail)
+        self.assertNotIn("{", msg_fail)
+        self.assertIn("claude - 로그인 확인 필요", msg_fail)
+        self.assertIn("다음 조치:", msg_fail)
+
+        # Success JSON -> classified as ok, no raw JSON.
+        ok_payload = json.dumps(
+            {
+                "run_id": "20261214-002",
+                "status": "pass",
+                "log_status": "ok",
+                "exit_code": 0,
+                "first_failure": None,
+                "current": "ok",
+                "vault_exists": True,
+                "steps": {"cli": {"status": "pass"}},
+            },
+            ensure_ascii=False,
+        )
+        kind_ok, title_ok, msg_ok = mdl.format_doctor_result(0, ok_payload)
+        self.assertEqual(kind_ok, "ok")
+        self.assertEqual(title_ok, "설치 진단 결과")
+        self.assertNotIn("{", msg_ok)
+        self.assertIn("정상", msg_ok)
+
+        # Controller distinguishes unrecorded (show_info) vs failure (show_error).
+        ui = FakeUI(
+            menu_choices=["doctor", "doctor", None],
+            info_choices=["메뉴로"],
+            error_choices=["메뉴로"],
+        )
+        runner = RecordingRunner([(rc_real, out_real), (1, fail_payload)])
+        ctrl = mdl.LauncherController(box_home=box, cli_path=cli, user_home=home, ui=ui, runner=runner)
+        self.assertEqual(ctrl.run(mode="launch"), 0)
+        info_events = [e for e in ui.events if e[0] == "show_info"]
+        err_events = [e for e in ui.events if e[0] == "show_error"]
+        self.assertEqual(len(info_events), 1)
+        self.assertEqual(info_events[0][1], "설치 진단 기록 없음")
+        self.assertEqual(len(err_events), 1)
+        self.assertEqual(err_events[0][1], "설치 진단 실패")
+
+    def test_menu_labels_are_concise_without_cli_command_strings(self):
+        self.assertEqual(set(mdl.ACTION_LABELS.keys()), set(mdl.ALLOWED_ACTIONS))
+        self.assertEqual(len(mdl.LABEL_TO_ACTION), len(mdl.ALLOWED_ACTIONS))
+        for label in mdl.ACTION_LABELS.values():
+            self.assertNotIn("ilson ", label)
+            self.assertNotIn("doctor --install", label)
+            self.assertNotIn("(", label)
+            self.assertNotIn(")", label)
+
 
 if __name__ == "__main__":
     unittest.main()
