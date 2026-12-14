@@ -560,9 +560,10 @@ def run_action(
 
 
 def compact_ps_script(script_text):
-    """Strip full-line comments and leading indentation for compact -EncodedCommand."""
+    """Strip leading BOM, full-line comments, and leading indentation for compact -EncodedCommand."""
+    text = script_text.lstrip('\ufeff')
     lines = []
-    for raw in script_text.splitlines():
+    for raw in text.splitlines():
         stripped = raw.strip()
         if not stripped or stripped.startswith('#'):
             continue
@@ -570,11 +571,24 @@ def compact_ps_script(script_text):
     return '\n'.join(lines)
 
 
+def encode_ui_script(ui_script):
+    """Compact and UTF-16LE base64-encode a PowerShell UI script for -EncodedCommand."""
+    try:
+        raw_text = Path(ui_script).read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LauncherError(
+            'UI_SCRIPT_UNREADABLE',
+            '런처 화면 구성 파일(windows_launcher_ui.ps1)을 읽지 못했습니다.',
+            '설치기를 다시 실행해 런처 파일을 복구해 주세요.',
+        ) from exc
+    script_text = compact_ps_script(raw_text)
+    return base64.b64encode(script_text.encode('utf-16le')).decode('ascii')
+
+
 def build_ui_launch_spec(install_root, *, state_home=None, mode='onboarding', initial_error='', initial_next_step=''):
     """Prepare PowerShell Windows Forms launch command with default host policy."""
     ui_script = resolve_ui_script(install_root)
-    script_text = compact_ps_script(ui_script.read_text(encoding='utf-8'))
-    encoded = base64.b64encode(script_text.encode('utf-16le')).decode('ascii')
+    encoded = encode_ui_script(ui_script)
     if len(encoded) > MAX_ENCODED_CMD_CHARS:
         raise LauncherError(
             'UI_SCRIPT_TOO_LARGE',
@@ -655,9 +669,10 @@ def probe_installation(install_root, state_home=None):
     try:
         ui = resolve_ui_script(root)
         info['ui_script'] = str(ui)
-        info['ui_encoded_length'] = len(
-            base64.b64encode(compact_ps_script(ui.read_text(encoding='utf-8')).encode('utf-16le'))
-        )
+        encoded = encode_ui_script(ui)
+        info['ui_encoded_length'] = len(encoded)
+        if len(encoded) > MAX_ENCODED_CMD_CHARS:
+            info['errors'].append('UI_SCRIPT_TOO_LARGE')
     except LauncherError as exc:
         info['errors'].append(exc.code)
     info['ok'] = len(info['errors']) == 0
