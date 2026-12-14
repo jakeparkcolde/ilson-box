@@ -520,7 +520,253 @@ Write-Output ("RSKIP=" + ($rSkip | ConvertTo-Json -Compress -Depth 5))
         self.assertEqual(r_dry['Status'], 'Planned')
         self.assertFalse((home / 'dry-root').exists())
         self.assertEqual(r_skip['Status'], 'SkippedNonWindows')
+        self.assertIn('Windows가 아닌 환경', r_skip['Message'])
         self.assertFalse((home / 'skip-root').exists())
+
+    def test_managed_launcher_file_conflict_preserves_original_and_creates_no_shortcuts(self):
+        home = make_scratch('ilson-ps-file-conflict-')
+        py_dir = home / 'py'
+        py_dir.mkdir(parents=True)
+        py_exe = py_dir / 'python.exe'
+        py_exe.write_text('stub py', encoding='utf-8')
+
+        # Case 1: Pre-existing user file at launcher/ilson_launcher.py (exact win-conflict-repro.log scenario).
+        root1 = home / 'case1-user-py'
+        desk1 = home / 'desk1'
+        prog1 = home / 'prog1'
+        for d in (root1 / 'launcher', desk1, prog1):
+            d.mkdir(parents=True)
+        (root1 / 'python-path.txt').write_text(str(py_exe), encoding='utf-8')
+        user_py = root1 / 'launcher' / 'ilson_launcher.py'
+        user_py.write_text('# my own script\nprint("keep me")\n', encoding='utf-8')
+
+        # Case 2: Symlink at launcher/windows_launcher_ui.ps1.
+        root2 = home / 'case2-symlink-ui'
+        desk2 = home / 'desk2'
+        prog2 = home / 'prog2'
+        for d in (root2 / 'launcher', desk2, prog2):
+            d.mkdir(parents=True)
+        (root2 / 'python-path.txt').write_text(str(py_exe), encoding='utf-8')
+        decoy_ui = home / 'decoy-ui.ps1'
+        decoy_ui.write_text('Write-Output "decoy"\n', encoding='utf-8')
+        os.symlink(decoy_ui, root2 / 'launcher' / 'windows_launcher_ui.ps1')
+
+        # Case 3: Valid install followed by user modification of ilson.ico + python change -> must preserve ico and not update .lnk.
+        root3 = home / 'case3-user-ico'
+        desk3 = home / 'desk3'
+        prog3 = home / 'prog3'
+        py2_dir = home / 'py2'
+        for d in (root3, desk3, prog3, py2_dir):
+            d.mkdir(parents=True)
+        py2_exe = py2_dir / 'python.exe'
+        py2_exe.write_text('stub py2', encoding='utf-8')
+        (root3 / 'python-path.txt').write_text(str(py_exe), encoding='utf-8')
+
+        body = f'''
+$r1 = Install-IlsonWindowsLauncher -InstallRoot "{root1}" -DesktopDir "{desk1}" -StartMenuProgramsDir "{prog1}" -AllowNonWindowsMock -ShortcutWriter $mockWriter
+Write-Output ("R1=" + ($r1 | ConvertTo-Json -Compress -Depth 5))
+
+$r2 = Install-IlsonWindowsLauncher -InstallRoot "{root2}" -DesktopDir "{desk2}" -StartMenuProgramsDir "{prog2}" -AllowNonWindowsMock -ShortcutWriter $mockWriter
+Write-Output ("R2=" + ($r2 | ConvertTo-Json -Compress -Depth 5))
+
+$r3a = Install-IlsonWindowsLauncher -InstallRoot "{root3}" -DesktopDir "{desk3}" -StartMenuProgramsDir "{prog3}" -AllowNonWindowsMock -ShortcutWriter $mockWriter
+Write-Output ("R3A=" + ($r3a | ConvertTo-Json -Compress -Depth 5))
+$utf8 = New-Object Text.UTF8Encoding($false)
+[IO.File]::WriteAllText("{root3 / 'launcher' / 'ilson.ico'}", "custom-user-icon", $utf8)
+[IO.File]::WriteAllText("{root3 / 'python-path.txt'}", "{py2_exe}", $utf8)
+$r3b = Install-IlsonWindowsLauncher -InstallRoot "{root3}" -DesktopDir "{desk3}" -StartMenuProgramsDir "{prog3}" -AllowNonWindowsMock -ShortcutWriter $mockWriter
+Write-Output ("R3B=" + ($r3b | ConvertTo-Json -Compress -Depth 5))
+'''
+        proc = self._run_embedded_install(body, home)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        r1 = json.loads(next(l[3:] for l in proc.stdout.splitlines() if l.startswith('R1=')))
+        r2 = json.loads(next(l[3:] for l in proc.stdout.splitlines() if l.startswith('R2=')))
+        r3a = json.loads(next(l[4:] for l in proc.stdout.splitlines() if l.startswith('R3A=')))
+        r3b = json.loads(next(l[4:] for l in proc.stdout.splitlines() if l.startswith('R3B=')))
+
+        # Case 1 assertions
+        self.assertEqual(r1['Status'], 'Preserved')
+        self.assertEqual(r1['Files']['ilson_launcher.py'], 'PreservedUserModified')
+        self.assertIn('ilson_launcher.py', r1['Message'])
+        self.assertIn('원본을 보존하고 바로가기를 만들지 않았습니다', r1['Message'])
+        self.assertEqual(user_py.read_text(encoding='utf-8'), '# my own script\nprint("keep me")\n')
+        self.assertEqual(list(desk1.iterdir()), [])
+        self.assertEqual(list(prog1.iterdir()), [])
+        self.assertFalse((root1 / 'launcher' / 'managed-launcher.json').exists())
+
+        # Case 2 assertions
+        self.assertEqual(r2['Status'], 'Preserved')
+        self.assertEqual(r2['Files']['windows_launcher_ui.ps1'], 'PreservedUnsafePath')
+        self.assertIn('windows_launcher_ui.ps1', r2['Message'])
+        self.assertTrue((root2 / 'launcher' / 'windows_launcher_ui.ps1').is_symlink())
+        self.assertEqual(list(desk2.iterdir()), [])
+        self.assertEqual(list(prog2.iterdir()), [])
+
+        # Case 3 assertions
+        self.assertEqual(r3a['Status'], 'Ready')
+        self.assertEqual(r3b['Status'], 'Preserved')
+        self.assertEqual(r3b['Files']['ilson.ico'], 'PreservedUserModified')
+        self.assertIn('ilson.ico', r3b['Message'])
+        self.assertEqual((root3 / 'launcher' / 'ilson.ico').read_text(encoding='utf-8'), 'custom-user-icon')
+        # Existing shortcut must NOT have been rewritten to py2_exe.
+        desk3_spec = json.loads((desk3 / '일손.lnk').read_text(encoding='utf-8'))
+        self.assertEqual(desk3_spec['TargetPath'], str(py_exe))
+
+    def test_managed_json_corrupt_foreign_symlink_preserved_and_valid_reinstall_succeeds(self):
+        home = make_scratch('ilson-ps-json-protect-')
+        py_dir = home / 'py'
+        py_dir.mkdir(parents=True)
+        py_exe = py_dir / 'python.exe'
+        py_exe.write_text('stub py', encoding='utf-8')
+
+        # Corrupt managed-launcher.json
+        r_corrupt = home / 'corrupt'
+        d_corrupt = home / 'd-corrupt'
+        p_corrupt = home / 'p-corrupt'
+        for d in (r_corrupt / 'launcher', d_corrupt, p_corrupt):
+            d.mkdir(parents=True)
+        (r_corrupt / 'python-path.txt').write_text(str(py_exe), encoding='utf-8')
+        (r_corrupt / 'launcher' / 'managed-launcher.json').write_text('{broken-json', encoding='utf-8')
+
+        # Foreign managed-shortcuts.json
+        r_foreign = home / 'foreign'
+        d_foreign = home / 'd-foreign'
+        p_foreign = home / 'p-foreign'
+        for d in (r_foreign / 'launcher', d_foreign, p_foreign):
+            d.mkdir(parents=True)
+        (r_foreign / 'python-path.txt').write_text(str(py_exe), encoding='utf-8')
+        (r_foreign / 'launcher' / 'managed-shortcuts.json').write_text('{"my_app": true}\n', encoding='utf-8')
+
+        # Symlink managed-launcher.json
+        r_sym = home / 'symlink'
+        d_sym = home / 'd-sym'
+        p_sym = home / 'p-sym'
+        for d in (r_sym / 'launcher', d_sym, p_sym):
+            d.mkdir(parents=True)
+        (r_sym / 'python-path.txt').write_text(str(py_exe), encoding='utf-8')
+        decoy_json = home / 'decoy.json'
+        decoy_json.write_text('{"schema": 1, "entries": {}}\n', encoding='utf-8')
+        os.symlink(decoy_json, r_sym / 'launcher' / 'managed-launcher.json')
+
+        # Valid existing identical launcher files without managed-launcher.json -> normal reinstall
+        r_valid = home / 'valid-reinstall'
+        d_valid = home / 'd-valid'
+        p_valid = home / 'p-valid'
+        for d in (r_valid / 'launcher', d_valid, p_valid):
+            d.mkdir(parents=True)
+        (r_valid / 'python-path.txt').write_text(str(py_exe), encoding='utf-8')
+        (r_valid / 'launcher' / 'ilson_launcher.py').write_bytes(LAUNCHER_PY.read_bytes())
+        (r_valid / 'launcher' / 'windows_launcher_ui.ps1').write_bytes(LAUNCHER_UI.read_bytes())
+        (r_valid / 'launcher' / 'ilson.ico').write_bytes(LAUNCHER_ICO.read_bytes())
+
+        body = f'''
+$rc = Install-IlsonWindowsLauncher -InstallRoot "{r_corrupt}" -DesktopDir "{d_corrupt}" -StartMenuProgramsDir "{p_corrupt}" -AllowNonWindowsMock -ShortcutWriter $mockWriter
+$rf = Install-IlsonWindowsLauncher -InstallRoot "{r_foreign}" -DesktopDir "{d_foreign}" -StartMenuProgramsDir "{p_foreign}" -AllowNonWindowsMock -ShortcutWriter $mockWriter
+$rs = Install-IlsonWindowsLauncher -InstallRoot "{r_sym}" -DesktopDir "{d_sym}" -StartMenuProgramsDir "{p_sym}" -AllowNonWindowsMock -ShortcutWriter $mockWriter
+$rv = Install-IlsonWindowsLauncher -InstallRoot "{r_valid}" -DesktopDir "{d_valid}" -StartMenuProgramsDir "{p_valid}" -AllowNonWindowsMock -ShortcutWriter $mockWriter
+Write-Output ("RC=" + ($rc | ConvertTo-Json -Compress -Depth 5))
+Write-Output ("RF=" + ($rf | ConvertTo-Json -Compress -Depth 5))
+Write-Output ("RS=" + ($rs | ConvertTo-Json -Compress -Depth 5))
+Write-Output ("RV=" + ($rv | ConvertTo-Json -Compress -Depth 5))
+'''
+        proc = self._run_embedded_install(body, home)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rc = json.loads(next(l[3:] for l in proc.stdout.splitlines() if l.startswith('RC=')))
+        rf = json.loads(next(l[3:] for l in proc.stdout.splitlines() if l.startswith('RF=')))
+        rs = json.loads(next(l[3:] for l in proc.stdout.splitlines() if l.startswith('RS=')))
+        rv = json.loads(next(l[3:] for l in proc.stdout.splitlines() if l.startswith('RV=')))
+
+        self.assertEqual(rc['Status'], 'Preserved')
+        self.assertEqual(rc['Files']['managed-launcher.json'], 'PreservedCorrupt')
+        self.assertIn('managed-launcher.json', rc['Message'])
+        self.assertEqual((r_corrupt / 'launcher' / 'managed-launcher.json').read_text(encoding='utf-8'), '{broken-json')
+        self.assertEqual(list(d_corrupt.iterdir()), [])
+        self.assertEqual(list(p_corrupt.iterdir()), [])
+
+        self.assertEqual(rf['Status'], 'Preserved')
+        self.assertEqual(rf['Files']['managed-shortcuts.json'], 'PreservedForeign')
+        self.assertIn('managed-shortcuts.json', rf['Message'])
+        self.assertEqual((r_foreign / 'launcher' / 'managed-shortcuts.json').read_text(encoding='utf-8'), '{"my_app": true}\n')
+        self.assertEqual(list(d_foreign.iterdir()), [])
+        self.assertEqual(list(p_foreign.iterdir()), [])
+
+        self.assertEqual(rs['Status'], 'Preserved')
+        self.assertEqual(rs['Files']['managed-launcher.json'], 'PreservedSymlink')
+        self.assertTrue((r_sym / 'launcher' / 'managed-launcher.json').is_symlink())
+        self.assertEqual(list(d_sym.iterdir()), [])
+        self.assertEqual(list(p_sym.iterdir()), [])
+
+        self.assertEqual(rv['Status'], 'Ready')
+        self.assertEqual(rv['Files']['ilson_launcher.py'], 'UpToDate')
+        self.assertEqual(rv['Files']['windows_launcher_ui.ps1'], 'UpToDate')
+        self.assertEqual(rv['Files']['ilson.ico'], 'UpToDate')
+        self.assertEqual(rv['Shortcuts']['desktop_open'], 'Created')
+        self.assertEqual(rv['Shortcuts']['start_open'], 'Created')
+        self.assertEqual(rv['Shortcuts']['start_settings'], 'Created')
+
+    def test_missing_desktop_or_programs_reports_partial_with_usable_korean_guidance(self):
+        home = make_scratch('ilson-ps-missing-dirs-')
+        py_dir = home / 'py'
+        py_dir.mkdir(parents=True)
+        py_exe = py_dir / 'python.exe'
+        py_exe.write_text('stub py', encoding='utf-8')
+
+        root_no_desk = home / 'no-desk'
+        prog_ok = home / 'prog-ok'
+        for d in (root_no_desk, prog_ok):
+            d.mkdir(parents=True)
+        (root_no_desk / 'python-path.txt').write_text(str(py_exe), encoding='utf-8')
+
+        root_no_prog = home / 'no-prog'
+        desk_ok = home / 'desk-ok'
+        for d in (root_no_prog, desk_ok):
+            d.mkdir(parents=True)
+        (root_no_prog / 'python-path.txt').write_text(str(py_exe), encoding='utf-8')
+
+        root_neither = home / 'neither'
+        root_neither.mkdir(parents=True)
+        (root_neither / 'python-path.txt').write_text(str(py_exe), encoding='utf-8')
+
+        missing_desk = home / 'does-not-exist-desktop'
+        missing_prog = home / 'does-not-exist-programs'
+
+        body = f'''
+$rNoDesk = Install-IlsonWindowsLauncher -InstallRoot "{root_no_desk}" -DesktopDir "{missing_desk}" -StartMenuProgramsDir "{prog_ok}" -AllowNonWindowsMock -ShortcutWriter $mockWriter
+$rNoProg = Install-IlsonWindowsLauncher -InstallRoot "{root_no_prog}" -DesktopDir "{desk_ok}" -StartMenuProgramsDir "{missing_prog}" -AllowNonWindowsMock -ShortcutWriter $mockWriter
+$rNone = Install-IlsonWindowsLauncher -InstallRoot "{root_neither}" -DesktopDir "{missing_desk}" -StartMenuProgramsDir "{missing_prog}" -AllowNonWindowsMock -ShortcutWriter $mockWriter
+Write-Output ("ND=" + ($rNoDesk | ConvertTo-Json -Compress -Depth 5))
+Write-Output ("NP=" + ($rNoProg | ConvertTo-Json -Compress -Depth 5))
+Write-Output ("NN=" + ($rNone | ConvertTo-Json -Compress -Depth 5))
+'''
+        proc = self._run_embedded_install(body, home)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        nd = json.loads(next(l[3:] for l in proc.stdout.splitlines() if l.startswith('ND=')))
+        np = json.loads(next(l[3:] for l in proc.stdout.splitlines() if l.startswith('NP=')))
+        nn = json.loads(next(l[3:] for l in proc.stdout.splitlines() if l.startswith('NN=')))
+
+        self.assertEqual(nd['Status'], 'Partial')
+        self.assertEqual(nd['Shortcuts']['desktop_open'], 'SkippedUnavailable')
+        self.assertEqual(nd['Shortcuts']['start_open'], 'Created')
+        self.assertEqual(nd['Shortcuts']['start_settings'], 'Created')
+        self.assertIn('바탕화면 경로 없음', nd['Message'])
+        self.assertIn('시작 메뉴 일손 / 일손 설정', nd['Message'])
+        self.assertIn('기존 설치는 정상', nd['Message'])
+
+        self.assertEqual(np['Status'], 'Partial')
+        self.assertEqual(np['Shortcuts']['desktop_open'], 'Created')
+        self.assertEqual(np['Shortcuts']['start_open'], 'SkippedUnavailable')
+        self.assertEqual(np['Shortcuts']['start_settings'], 'SkippedUnavailable')
+        self.assertIn('시작 메뉴 경로 없음', np['Message'])
+        self.assertIn('바탕화면 일손 아이콘', np['Message'])
+        self.assertIn('기존 설치는 정상', np['Message'])
+
+        self.assertEqual(nn['Status'], 'Partial')
+        self.assertEqual(nn['Shortcuts']['desktop_open'], 'SkippedUnavailable')
+        self.assertEqual(nn['Shortcuts']['start_open'], 'SkippedUnavailable')
+        self.assertEqual(nn['Shortcuts']['start_settings'], 'SkippedUnavailable')
+        self.assertIn('바탕화면 경로 없음', nn['Message'])
+        self.assertIn('시작 메뉴 경로 없음', nn['Message'])
+        self.assertIn('기존 설치는 정상', nn['Message'])
 
     def test_current_process_path_does_not_duplicate_bin_regression(self):
         pwsh = find_pwsh()
