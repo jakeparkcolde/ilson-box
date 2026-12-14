@@ -308,6 +308,36 @@ setup_telegram() {
     return 0
 }
 
+mac_desktop_launcher() {
+    local launcher_lib="$ILSON_HOME/lib/mac_desktop_launcher.py"
+    [ -f "$launcher_lib" ] || launcher_lib="$TEMPLATE/lib/mac_desktop_launcher.py"
+    [ -f "$launcher_lib" ] || {
+        printf '바탕화면 런처 파일이 없습니다 — 일손 설치 명령을 다시 실행하세요.\n' >&2; return 1;
+    }
+    has python3 || { printf 'Python이 없습니다 — ilson setup 을 실행하세요.\n' >&2; return 1; }
+    python3 -B "$launcher_lib" "$@" --home "$ILSON_HOME" --cli "$SELF" --user-home "$HOME"
+}
+
+setup_desktop_launcher() {
+    [ "$SANDBOX" = "0" ] && ! is_sandbox_box && [ "${ILSON_DRY_RUN:-0}" != "1" ] || return 0
+    sec '8-2' "바탕화면 일손 아이콘"
+    local out rc=0
+    out=$(mac_desktop_launcher install 2>&1) || rc=$?
+    if [ "$rc" = 0 ]; then
+        case "$out" in
+            CREATED:*) ok "바탕화면 '일손' 아이콘" "${out#CREATED:}" ;;
+            UPDATED:*) ok "바탕화면 '일손' 아이콘 갱신" "${out#UPDATED:}" ;;
+            UNCHANGED:*) ok "바탕화면 '일손' 아이콘 유지" "${out#UNCHANGED:}" ;;
+            PRESERVED:*) warn "바탕화면 '일손' 아이콘 보존" "${out#PRESERVED:}" ;;
+            SKIPPED:*) warn "바탕화면 '일손' 아이콘 건너뜀" "${out#SKIPPED:}" ;;
+            *) ok "바탕화면 '일손' 아이콘" "$out" ;;
+        esac
+    else
+        warn "바탕화면 '일손' 아이콘 생성 실패" "${out:-바탕화면 권한을 확인한 뒤 ilson launcher --install 로 다시 시도하세요 (기존 설치는 정상입니다)}"
+    fi
+    return 0
+}
+
 # Bound daemon/auth checks even before Homebrew/coreutils exists. No raw error
 # output is treated as an address or authentication result.
 bounded() {
@@ -1187,6 +1217,7 @@ setup_body() {
     diag_step_start setup.telegram false
     setup_telegram
     diag_step_end setup.telegram ok OK false 0
+    setup_desktop_launcher
     diag_skip setup.auth-pending AUTH_PENDING false
     printf '\n필수 2단계 (지금 바로 시작):\n'
     if claude_logged_in; then
@@ -1196,6 +1227,7 @@ setup_body() {
     fi
     printf '  2. 예약 업무 시작: ilson start (일상 결재·보고서·위키는 https://ilson.work · 로컬 설정·진단은 ilson open)\n'
     printf '  → 현재 준비 상태와 다음 명령은 언제든 ilson guide (또는 ilson quickstart) 로 확인하세요.\n'
+    printf '  → 바탕화면의 '\''일손'\'' 아이콘으로도 설정·업무 화면 열기·진단·업데이트·라이선스 등록을 실행할 수 있습니다 (설정 재진입: Option 클릭 또는 ilson launcher).\n'
     printf '\n선택 확장 (나중에 필요할 때 — 지금 안 해도 사용 가능):\n'
     printf '  • 텔레그램 알림: ilson telegram connect · Codex 자동 폴백: codex 로그인\n'
     printf '  • 상시 전원: ilson setup --configure-machine · 원격 접속: Tailscale · Obsidian 볼트: "%s/vault"\n' "$ILSON_HOME"
@@ -1405,6 +1437,7 @@ usage() {
   skill share|list|get|withdraw                 승인형 스킬 나눔
   people add | list | get                    직원 등록·목록·ID 확인 (people add --help)
   open                                        이 맥의 웹 관리자 열기
+  launcher [--settings|--install|--status]    바탕화면 '일손' 아이콘 설정 메뉴·생성·상태 확인
   admin start | status | stop                 웹 관리자 시작·상태·중지 (예약 업무와 별개)
   pair --code <코드> [--pairing-file <json>] [--cloud]  페어링 파일 쓰기 또는 클라우드 연결
   cloud pair|sync|worker|status|submit-draft|sync-wiki|schedule-wiki  클라우드 러너(ilson.work) 연결·동기화·워커·위키 정기 연동
@@ -1478,7 +1511,7 @@ fi
 # Setup and safe diagnostic/stop commands remain usable without a license.
 case "$cmd:${1:-}" in
     setup:*|init:*|doctor:*|guide:*|quickstart:*|help:*|--help:*|-h:*|:*) ;;
-    open:*|admin:start|admin:stop|admin:status|admin:|pause:*|telegram:status|telegram:approval-status|telegram:approval-stop|telegram:approval-disconnect|cloud:status) ;;
+    open:*|launcher:*|admin:start|admin:stop|admin:status|admin:|pause:*|telegram:status|telegram:approval-status|telegram:approval-stop|telegram:approval-disconnect|cloud:status) ;;
     shield:*|instinct:*|eval:*|hooks:*|autosave:*|wiki:*) ;;
     update:--rollback|usage:|usage:stop) ;;
     *:--help|*:-h) ;;
@@ -1510,6 +1543,29 @@ if [ "$cmd" = skill ]; then
 fi
 if [ "$cmd" = open ]; then
     web_admin open "$@"; exit $?
+fi
+if [ "$cmd" = launcher ]; then
+    launcher_mode="${1:---settings}"
+    case "$launcher_mode" in
+        --settings)
+            [ "$#" -le 1 ] || { usage; exit 2; }
+            mac_desktop_launcher run --mode settings; exit $?
+            ;;
+        --install)
+            [ "$#" -le 1 ] || { usage; exit 2; }
+            ! is_sandbox_box || die "샌드박스에서는 바탕화면 아이콘을 생성하지 않습니다"
+            mac_desktop_launcher install; exit $?
+            ;;
+        --status)
+            shift
+            mac_desktop_launcher status "$@"; exit $?
+            ;;
+        --dry-run)
+            [ "$#" -le 1 ] || { usage; exit 2; }
+            mac_desktop_launcher run --mode settings --dry-run; exit $?
+            ;;
+        *) usage; exit 2 ;;
+    esac
 fi
 if [ "$cmd" = admin ]; then
     admin_command="${1:-status}"; [ "$#" -eq 0 ] || shift
