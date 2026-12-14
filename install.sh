@@ -474,24 +474,45 @@ ok "$BIN_DIR/ilson"
 diag_step_end cli.link ok OK true 0
 diag_step_start path.persist
 
-# ~/.zprofile only reaches login shells. Orca, Claude Code and other non-login zsh shells read ~/.zshrc,
-# and a bash user reads the bash startup files, so the same line goes into each of them once.
-# The rule matches course/install-intel-mac.sh: a file already counts when it holds the line in either
-# form (this installer writes the expanded path, the Intel installer and the lecture workaround use $HOME);
-# a symlink, a directory or a file that cannot be written is never followed or replaced — the line to add
-# by hand is printed and listed again in the summary, and the install goes on.
+# zsh login shells read .zprofile, interactive shells read .zshrc. Recognize both
+# the expanded registration and the $HOME form used by the Intel installer.
+# Keep user files intact if a later literal PATH assignment drops the bin directory:
+# append a guard that only restores it when missing at shell startup.
 LINE="export PATH=\"$BIN_DIR:\$PATH\""
 case "$BIN_DIR" in
     "$HOME"/*) HOME_LINE="export PATH=\"\$HOME/${BIN_DIR#"$HOME"/}:\$PATH\"" ;;
     *) HOME_LINE="$LINE" ;;
 esac
 PATH_MANUAL=""
-has_path_line() {
-    # Whole-line match after trimming surrounding blanks; an unreadable file counts as not having it.
-    ILSON_LINE_A="$LINE" ILSON_LINE_B="$HOME_LINE" awk '
+RESTORE_LINE=$LINE
+if quoted_bin=$(diag_quote "$BIN_DIR"); then
+    RESTORE_LINE="case \":\$PATH:\" in *:$quoted_bin:*) ;; *) export PATH=$quoted_bin:\"\$PATH\" ;; esac"
+fi
+path_line_to_add() {
+    # Inspect plain assignments only. Never source the user's startup files here.
+    ILSON_LINE_A="$LINE" ILSON_LINE_B="$HOME_LINE" ILSON_BIN="$BIN_DIR" ILSON_RESTORE="$RESTORE_LINE" awk '
         { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
-        $0 == ENVIRON["ILSON_LINE_A"] || $0 == ENVIRON["ILSON_LINE_B"] { found = 1; exit }
-        END { exit !found }' "$1" 2>/dev/null
+        $0 == ENVIRON["ILSON_LINE_A"] || $0 == ENVIRON["ILSON_LINE_B"] || $0 == ENVIRON["ILSON_RESTORE"] {
+            registered = 1; reset = 0; next
+        }
+        registered && /^(export[[:space:]]+)?PATH=/ {
+            value = substr($0, index($0, "=") + 1)
+            # A shell comment starts after whitespace outside the value.
+            if (match(value, /^"[^"$`\\]*"/) || match(value, /^\047[^\047]*\047/)) {
+                rest = substr(value, RLENGTH + 1)
+                value = substr(value, 2, RLENGTH - 2)
+            } else {
+                match(value, /^[-[:alnum:]_.\/:]*/)
+                rest = substr(value, RLENGTH + 1)
+                value = substr(value, 1, RLENGTH)
+            }
+            if (rest !~ /^([[:space:]]+#.*)?$/) next
+            reset = !index(":" value ":", ":" ENVIRON["ILSON_BIN"] ":")
+        }
+        END {
+            if (!registered) print ENVIRON["ILSON_LINE_A"]
+            else if (reset) print ENVIRON["ILSON_RESTORE"]
+        }' "$1" 2>/dev/null
 }
 path_manual() {
     say "PATH 줄을 쓰지 못함 ($1) — 직접 추가하세요: $LINE"
@@ -499,12 +520,14 @@ path_manual() {
 "
 }
 add_path_line() {
-    if [ -f "$1" ] && has_path_line "$1"; then
+    path_line=$LINE
+    if [ -f "$1" ]; then path_line=$(path_line_to_add "$1") || path_line=$LINE; fi
+    if [ -z "$path_line" ]; then
         ok "PATH 줄이 이미 있음 ($1)"
     elif [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
         # A link (dotfile manager) or a directory: never write through it.
         path_manual "$1"
-    elif printf '\n# ilson\n%s\n' "$LINE" 2>/dev/null >> "$1"; then
+    elif printf '\n# ilson\n%s\n' "$path_line" 2>/dev/null >> "$1"; then
         ok "PATH 추가 ($1)"
     else
         # e.g. a read-only or root-owned ~/.zshrc: report it instead of stopping the install
