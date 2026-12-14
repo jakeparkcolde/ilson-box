@@ -475,7 +475,7 @@ diag_step_end cli.link ok OK true 0
 diag_step_start path.persist
 
 # zsh login shells read .zprofile, interactive shells read .zshrc, and
-# non-interactive non-login shells (e.g. Herdr hc exec) read only .zshenv.
+# non-interactive non-login shells (e.g. Herdr hc exec -- /bin/zsh -c) read only .zshenv.
 # Recognize both the expanded registration and the $HOME form used by the
 # Intel installer. Keep user files intact if a later literal PATH assignment
 # drops the bin directory: append a guard that only restores it when missing
@@ -520,33 +520,14 @@ path_line_to_add() {
         }' "$1" 2>/dev/null
 }
 zshenv_line_to_add() {
-    # Inspect plain assignments only. Never source the user's startup files here.
-    ILSON_LINE_A="$LINE" ILSON_LINE_B="$HOME_LINE" ILSON_BIN="$BIN_DIR" ILSON_RESTORE="$RESTORE_LINE" ILSON_ZSHENV="$ZSHENV_LINE" awk '
-        {
-            raw = $0
-            sub(/[[:space:]]+$/, "", raw)
-            if (raw == ENVIRON["ILSON_ZSHENV"] || raw == ENVIRON["ILSON_LINE_A"] || raw == ENVIRON["ILSON_LINE_B"] || raw == ENVIRON["ILSON_RESTORE"]) {
-                registered = 1; reset = 0; next
-            }
-            sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "")
-        }
-        registered && /^(export[[:space:]]+)?PATH=/ {
-            value = substr($0, index($0, "=") + 1)
-            # A shell comment starts after whitespace outside the value.
-            if (match(value, /^"[^"$`\\]*"/) || match(value, /^\047[^\047]*\047/)) {
-                rest = substr(value, RLENGTH + 1)
-                value = substr(value, 2, RLENGTH - 2)
-            } else {
-                match(value, /^[-[:alnum:]_.\/:]*/)
-                rest = substr(value, RLENGTH + 1)
-                value = substr(value, 1, RLENGTH)
-            }
-            if (rest !~ /^([[:space:]]+#.*)?$/) next
-            reset = !index(":" value ":", ":" ENVIRON["ILSON_BIN"] ":")
-        }
-        END {
-            if (!registered || reset) print ENVIRON["ILSON_ZSHENV"]
-        }' "$1" 2>/dev/null
+    # Check only whether the last effective line is already our exact guard.
+    # Never source the user's startup files here.
+    [ -r "$1" ] || return 1
+    ILSON_ZSHENV="$ZSHENV_LINE" awk '
+        /^[[:space:]]*(#.*)?$/ { next }
+        { last = $0; sub(/[[:space:]]+$/, "", last) }
+        END { if (last != ENVIRON["ILSON_ZSHENV"]) print ENVIRON["ILSON_ZSHENV"] }
+    ' "$1" 2>/dev/null
 }
 path_manual() {
     say "PATH 줄을 쓰지 못함 ($1) — 직접 추가하세요: $LINE"
@@ -585,7 +566,12 @@ add_zshenv_line() {
         zshenv_manual "$1"
     else
         zshenv_line=$ZSHENV_LINE
-        if [ -f "$1" ]; then zshenv_line=$(zshenv_line_to_add "$1") || zshenv_line=$ZSHENV_LINE; fi
+        if [ -f "$1" ]; then
+            if ! zshenv_line=$(zshenv_line_to_add "$1"); then
+                zshenv_manual "$1"
+                return
+            fi
+        fi
         if [ -z "$zshenv_line" ]; then
             ok "비대화형 zsh PATH 줄이 이미 있음 ($1)"
         elif { printf '\n# ilson\n%s\n' "$zshenv_line" >> "$1"; } 2>/dev/null; then
@@ -647,7 +633,8 @@ case ":$PATH:" in
         export PATH
         ;;
 esac
-say "이미 켜져 있는 터미널·Herdr 등 앱은 기존 환경(PATH)을 유지할 수 있으므로, 명령이 안 보이면 해당 앱이나 새 창을 다시 열어주세요."
+say "이미 켜져 있는 터미널·Herdr 등 앱은 기존 환경(PATH)을 유지할 수 있습니다. 먼저 새 터미널에서 ilson --version 과 claude --version 을 확인하세요."
+say "Herdr는 창을 다시 열어도 기존 코어 환경이 남을 수 있습니다. Herdr에서만 안 보이면 진행 중인 작업을 확인한 뒤 PATH가 정상인 새 터미널에서 직접 hc server restart 를 실행하세요 (잠시 연결 끊김)."
 
 if [ -n "$PATH_MANUAL" ] || [ -n "$ZSHENV_MANUAL" ]; then diag_step_end path.persist skipped-with-reason PATH_MANUAL false
 else diag_step_end path.persist ok OK true 0; fi

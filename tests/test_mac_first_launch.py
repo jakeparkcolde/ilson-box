@@ -252,20 +252,55 @@ fi
         self.install_path()
         self.assertEqual(zshenv.read_bytes(), first)
 
-        # 2. Top-level working registration without reset is preserved untouched.
+        # 2. Working user registration: original prefix preserved, PATH order
+        # unchanged, no duplicate bin entry, and reinstall is byte-identical.
         working = HOME_LINE + '\nexport PATH="$HOME/more:$PATH"\n'
         zshenv.write_text(working)
         self.install_path()
-        self.assertEqual(zshenv.read_text(), working)
-        plain = self.launch("-c")
+        first_working = zshenv.read_bytes()
+        self.assertTrue(first_working.startswith(working.encode()))
+        self.install_path()
+        self.assertEqual(zshenv.read_bytes(), first_working)
+        plain = self.launch("-c", probe=PROBE + '\nprint -r -- "$PATH"')
         self.assertEqual(plain.returncode, 0, plain.stderr)
-        self.assertEqual(plain.stdout.splitlines(), EXPECTED_OUTPUT)
+        lines = plain.stdout.splitlines()
+        self.assertEqual(lines[:2], EXPECTED_OUTPUT)
+        expected_path = f"{self.home / 'more'}:{self.bin}:{SYSTEM_PATH}"
+        self.assertEqual(lines[2], expected_path)
+        self.assertEqual(lines[2].split(":").count(str(self.bin)), 1)
 
         # 3. Indented login-only registration does not satisfy non-login zsh -c.
         login_only = 'if [[ -o login ]]; then\n    ' + HOME_LINE + '\nfi\n'
         zshenv.write_text(login_only)
         self.install_path()
-        self.assertTrue(zshenv.read_text().startswith(login_only))
+        first_login = zshenv.read_bytes()
+        self.assertTrue(first_login.startswith(login_only.encode()))
+        self.install_path()
+        self.assertEqual(zshenv.read_bytes(), first_login)
+        plain = self.launch("-c")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertEqual(plain.stdout.splitlines(), EXPECTED_OUTPUT)
+
+        # 4. Unindented login-only block (case A) does not satisfy non-login zsh -c.
+        no_indent_login = 'if [[ -o login ]]; then\n' + HOME_LINE + '\nfi\n'
+        zshenv.write_text(no_indent_login)
+        self.install_path()
+        first_no_indent = zshenv.read_bytes()
+        self.assertTrue(first_no_indent.startswith(no_indent_login.encode()))
+        self.install_path()
+        self.assertEqual(zshenv.read_bytes(), first_no_indent)
+        plain = self.launch("-c")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertEqual(plain.stdout.splitlines(), EXPECTED_OUTPUT)
+
+        # 5. Dynamic PATH reset using $HOME (case B) drops ~/.local/bin before guard.
+        dynamic_reset = HOME_LINE + '\nexport PATH="$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin"\n'
+        zshenv.write_text(dynamic_reset)
+        self.install_path()
+        first_dynamic = zshenv.read_bytes()
+        self.assertTrue(first_dynamic.startswith(dynamic_reset.encode()))
+        self.install_path()
+        self.assertEqual(zshenv.read_bytes(), first_dynamic)
         plain = self.launch("-c")
         self.assertEqual(plain.returncode, 0, plain.stderr)
         self.assertEqual(plain.stdout.splitlines(), EXPECTED_OUTPUT)
@@ -318,17 +353,33 @@ fi
         self.assertEqual(list((dir_home / ".zshenv").iterdir()), [])
         self.assertIn("PATH_MANUAL", res.stdout)
 
-        # 4. Read-only .zshenv: preserved and reported as manual.
+        # 4. Read-only and unreadable .zshenv: preserved and reported as manual.
         if os.geteuid() != 0:
             ro_home = self.home / "ro-home"
             ro_home.mkdir()
             ro_file = ro_home / ".zshenv"
-            ro_file.write_text("# readonly\n")
-            os.chmod(ro_file, 0o400)
-            self.addCleanup(os.chmod, ro_file, 0o600)
+            fd = os.open(ro_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o400)
+            try:
+                os.write(fd, b"# readonly\n")
+            finally:
+                os.close(fd)
             ro_env = dict(self.env, HOME=str(ro_home), ZDOTDIR=str(ro_home))
             res = self.install_path(env=ro_env, home=ro_home)
             self.assertEqual(ro_file.read_text(), "# readonly\n")
+            self.assertIn("PATH_MANUAL", res.stdout)
+
+            unreadable_home = self.home / "unreadable-home"
+            unreadable_home.mkdir()
+            unreadable_file = unreadable_home / ".zshenv"
+            payload = b"# writeonly\n"
+            fd = os.open(unreadable_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o200)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            unreadable_env = dict(self.env, HOME=str(unreadable_home), ZDOTDIR=str(unreadable_home))
+            res = self.install_path(env=unreadable_env, home=unreadable_home)
+            self.assertEqual(os.path.getsize(unreadable_file), len(payload))
             self.assertIn("PATH_MANUAL", res.stdout)
 
         # 5. Different ZDOTDIR: do not touch either ZDOTDIR/.zshenv or HOME/.zshenv.

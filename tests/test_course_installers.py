@@ -550,13 +550,29 @@ class BoxInstallerPathTests(unittest.TestCase):
 
     def test_cli_only_install_enables_non_interactive_zsh_and_guides_open_apps(self):
         self.use_home_bin()
-        first = self.install('/bin/zsh')
-        self.assertIn('이미 켜져 있는', first.stdout)
+        fake_hc_dir = self.base / 'fake-hc'
+        fake_hc_dir.mkdir()
+        hc_marker = self.base / 'hc-invoked'
+        fd = os.open(fake_hc_dir / 'hc', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o700)
+        try:
+            os.write(fd, f'#!/bin/sh\necho "$@" > "{hc_marker}"\n'.encode('utf-8'))
+        finally:
+            os.close(fd)
+        extra_env = {'PATH': f'{fake_hc_dir}:{os.environ["PATH"]}'}
+        first = self.install('/bin/zsh', extra_env=extra_env)
+        for expected in ('이미 켜져 있는', 'ilson --version', 'claude --version',
+                         '코어 환경', 'hc server restart', '잠시 연결 끊김'):
+            self.assertIn(expected, first.stdout)
+        self.assertFalse(hc_marker.exists())
         zshenv = self.home / '.zshenv'
         self.assertTrue(zshenv.is_file())
         first_bytes = zshenv.read_bytes()
-        second = self.install('/bin/zsh', on_path=True)
-        self.assertIn('이미 켜져 있는', second.stdout)
+        second = self.install('/bin/zsh', on_path=True,
+                              extra_env={'PATH': f'{self.bin}:{fake_hc_dir}:{os.environ["PATH"]}'})
+        for expected in ('이미 켜져 있는', 'ilson --version', 'claude --version',
+                         '코어 환경', 'hc server restart', '잠시 연결 끊김'):
+            self.assertIn(expected, second.stdout)
+        self.assertFalse(hc_marker.exists())
         self.assertEqual(zshenv.read_bytes(), first_bytes)
         (self.bin / 'claude').symlink_to('/bin/echo')
         minimal_env = {'HOME': str(self.home), 'ZDOTDIR': str(self.home), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}
