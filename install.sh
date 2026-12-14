@@ -9,8 +9,8 @@
 #   1. preflight   macOS · Apple Silicon/Intel · curl · tar
 #   2. fetch       ilson CLI + template/ (they must stay together — ilson reads $SELF_DIR/template)
 #   3. install     -> $CLI_DIR (default ~/.ilson-cli), kept apart from the box itself (~/ilson)
-#   4. link        -> $BIN_DIR/ilson (default ~/.local/bin), PATH appended to ~/.zprofile and ~/.zshrc
-#                     (bash: login profile and ~/.bashrc) if missing
+#   4. link        -> $BIN_DIR/ilson (default ~/.local/bin), PATH appended to ~/.zprofile, ~/.zshrc,
+#                     and a non-interactive non-login zsh guard to ~/.zshenv (bash: login profile and ~/.bashrc) if missing
 #   5. setup       install tools and stage the box; authentication stays interactive
 #
 # Sources, in order of precedence:
@@ -474,19 +474,24 @@ ok "$BIN_DIR/ilson"
 diag_step_end cli.link ok OK true 0
 diag_step_start path.persist
 
-# zsh login shells read .zprofile, interactive shells read .zshrc. Recognize both
-# the expanded registration and the $HOME form used by the Intel installer.
-# Keep user files intact if a later literal PATH assignment drops the bin directory:
-# append a guard that only restores it when missing at shell startup.
+# zsh login shells read .zprofile, interactive shells read .zshrc, and
+# non-interactive non-login shells (e.g. Herdr hc exec) read only .zshenv.
+# Recognize both the expanded registration and the $HOME form used by the
+# Intel installer. Keep user files intact if a later literal PATH assignment
+# drops the bin directory: append a guard that only restores it when missing
+# at shell startup.
 LINE="export PATH=\"$BIN_DIR:\$PATH\""
 case "$BIN_DIR" in
     "$HOME"/*) HOME_LINE="export PATH=\"\$HOME/${BIN_DIR#"$HOME"/}:\$PATH\"" ;;
     *) HOME_LINE="$LINE" ;;
 esac
 PATH_MANUAL=""
+ZSHENV_MANUAL=""
 RESTORE_LINE=$LINE
+ZSHENV_LINE=""
 if quoted_bin=$(diag_quote "$BIN_DIR"); then
     RESTORE_LINE="case \":\$PATH:\" in *:$quoted_bin:*) ;; *) export PATH=$quoted_bin:\"\$PATH\" ;; esac"
+    ZSHENV_LINE="if [[ ! -o interactive && ! -o login ]]; then case \":\${PATH:-}:\" in *:$quoted_bin:*) ;; *) export PATH=\"\${PATH:+\$PATH:}\"$quoted_bin ;; esac; fi"
 fi
 path_line_to_add() {
     # Inspect plain assignments only. Never source the user's startup files here.
@@ -514,9 +519,47 @@ path_line_to_add() {
             else if (reset) print ENVIRON["ILSON_RESTORE"]
         }' "$1" 2>/dev/null
 }
+zshenv_line_to_add() {
+    # Inspect plain assignments only. Never source the user's startup files here.
+    ILSON_LINE_A="$LINE" ILSON_LINE_B="$HOME_LINE" ILSON_BIN="$BIN_DIR" ILSON_RESTORE="$RESTORE_LINE" ILSON_ZSHENV="$ZSHENV_LINE" awk '
+        {
+            raw = $0
+            sub(/[[:space:]]+$/, "", raw)
+            if (raw == ENVIRON["ILSON_ZSHENV"] || raw == ENVIRON["ILSON_LINE_A"] || raw == ENVIRON["ILSON_LINE_B"] || raw == ENVIRON["ILSON_RESTORE"]) {
+                registered = 1; reset = 0; next
+            }
+            sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "")
+        }
+        registered && /^(export[[:space:]]+)?PATH=/ {
+            value = substr($0, index($0, "=") + 1)
+            # A shell comment starts after whitespace outside the value.
+            if (match(value, /^"[^"$`\\]*"/) || match(value, /^\047[^\047]*\047/)) {
+                rest = substr(value, RLENGTH + 1)
+                value = substr(value, 2, RLENGTH - 2)
+            } else {
+                match(value, /^[-[:alnum:]_.\/:]*/)
+                rest = substr(value, RLENGTH + 1)
+                value = substr(value, 1, RLENGTH)
+            }
+            if (rest !~ /^([[:space:]]+#.*)?$/) next
+            reset = !index(":" value ":", ":" ENVIRON["ILSON_BIN"] ":")
+        }
+        END {
+            if (!registered || reset) print ENVIRON["ILSON_ZSHENV"]
+        }' "$1" 2>/dev/null
+}
 path_manual() {
     say "PATH 줄을 쓰지 못함 ($1) — 직접 추가하세요: $LINE"
     PATH_MANUAL="$PATH_MANUAL    · $1
+"
+}
+zshenv_manual() {
+    if [ -n "$ZSHENV_LINE" ]; then
+        say "비대화형 zsh PATH 줄을 쓰지 못함 ($1) — 직접 추가하세요: $ZSHENV_LINE"
+    else
+        say "비대화형 zsh PATH 줄을 쓰지 못함 ($1) — $BIN_DIR 경로를 직접 확인하세요"
+    fi
+    ZSHENV_MANUAL="$ZSHENV_MANUAL    · $1
 "
 }
 add_path_line() {
@@ -534,9 +577,34 @@ add_path_line() {
         path_manual "$1"
     fi
 }
+add_zshenv_line() {
+    if [ -z "$ZSHENV_LINE" ]; then
+        zshenv_manual "$1"
+    elif [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+        # A link (dotfile manager) or a directory: never read or write through it.
+        zshenv_manual "$1"
+    else
+        zshenv_line=$ZSHENV_LINE
+        if [ -f "$1" ]; then zshenv_line=$(zshenv_line_to_add "$1") || zshenv_line=$ZSHENV_LINE; fi
+        if [ -z "$zshenv_line" ]; then
+            ok "비대화형 zsh PATH 줄이 이미 있음 ($1)"
+        elif { printf '\n# ilson\n%s\n' "$zshenv_line" >> "$1"; } 2>/dev/null; then
+            ok "비대화형 zsh PATH 추가 ($1)"
+        else
+            # e.g. a read-only or root-owned ~/.zshenv: report it instead of stopping the install
+            zshenv_manual "$1"
+        fi
+    fi
+}
 add_path_lines() {
     add_path_line "$HOME/.zprofile"
     add_path_line "$HOME/.zshrc"
+    if [ -n "${ZDOTDIR+x}" ] && [ "${ZDOTDIR%/}" != "${HOME%/}" ]; then
+        say "다른 ZDOTDIR 설정 감지 (${ZDOTDIR:-<빈 값>}) — 비대화형 zsh 설정을 자동 수정하지 않았습니다."
+        zshenv_manual "${ZDOTDIR:+${ZDOTDIR%/}/}.zshenv"
+    else
+        add_zshenv_line "$HOME/.zshenv"
+    fi
     case "${SHELL:-}" in
         */bash)
             # A bash login shell reads only the first of these that exists; do not create one that hides another.
@@ -550,9 +618,18 @@ add_path_lines() {
     esac
 }
 print_path_manual() {
-    [ -n "$PATH_MANUAL" ] || return 0
-    printf '  PATH 직접 추가 필요: 아래 파일에 이 줄을 넣으세요 — %s\n' "$LINE"
-    printf '%s' "$PATH_MANUAL"
+    if [ -n "$PATH_MANUAL" ]; then
+        printf '  PATH 직접 추가 필요: 아래 파일에 이 줄을 넣으세요 — %s\n' "$LINE"
+        printf '%s' "$PATH_MANUAL"
+    fi
+    if [ -n "$ZSHENV_MANUAL" ]; then
+        if [ -n "$ZSHENV_LINE" ]; then
+            printf '  비대화형 zsh PATH 직접 추가 필요: 아래 파일에 이 줄을 넣으세요 — %s\n' "$ZSHENV_LINE"
+        else
+            printf '  비대화형 zsh PATH 직접 추가 필요: 아래 파일에 %s 경로를 직접 추가하세요\n' "$BIN_DIR"
+        fi
+        printf '%s' "$ZSHENV_MANUAL"
+    fi
 }
 
 case ":$PATH:" in
@@ -570,8 +647,9 @@ case ":$PATH:" in
         export PATH
         ;;
 esac
+say "이미 켜져 있는 터미널·Herdr 등 앱은 기존 환경(PATH)을 유지할 수 있으므로, 명령이 안 보이면 해당 앱이나 새 창을 다시 열어주세요."
 
-if [ -n "$PATH_MANUAL" ]; then diag_step_end path.persist skipped-with-reason PATH_MANUAL false
+if [ -n "$PATH_MANUAL" ] || [ -n "$ZSHENV_MANUAL" ]; then diag_step_end path.persist skipped-with-reason PATH_MANUAL false
 else diag_step_end path.persist ok OK true 0; fi
 diag_skip verify.current USER_CONFIRMATION_REQUIRED false
 diag_skip verify.new-window USER_CONFIRMATION_REQUIRED false
