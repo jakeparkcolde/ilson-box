@@ -446,12 +446,14 @@ class BoxInstallerPathTests(unittest.TestCase):
         self.bin = self.home / '.local/bin'
         self.line = 'export PATH="' + str(self.bin) + ':$PATH"'
 
-    def install(self, shell, on_path=False):
-        environ = {k: v for k, v in os.environ.items() if not k.startswith('ILSON_')}
+    def install(self, shell, on_path=False, extra_env=None):
+        environ = {k: v for k, v in os.environ.items() if not k.startswith('ILSON_') and k != 'ZDOTDIR'}
         path = os.environ['PATH']
         environ.update(HOME=str(self.home), SHELL=shell, ILSON_SRC=str(self.src), ILSON_CLI_DIR=str(self.cli),
                        ILSON_BIN_DIR=str(self.bin), ILSON_HOME=str(self.box),
                        PATH=(str(self.bin) + ':' + path) if on_path else path)
+        if extra_env:
+            environ.update(extra_env)
         result = subprocess.run(['sh', str(ROOT / 'install.sh'), '--cli-only'], env=environ,
                                 text=True, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -545,6 +547,71 @@ class BoxInstallerPathTests(unittest.TestCase):
         self.install('/bin/bash', on_path=True)
         for name in ('.zprofile', '.zshrc', '.bash_profile', '.bashrc'):
             self.assertEqual(intel.path_lines(self.home / name), 1, name)
+
+    def test_cli_only_install_enables_non_interactive_zsh_and_guides_open_apps(self):
+        self.use_home_bin()
+        fake_hc_dir = self.base / 'fake-hc'
+        fake_hc_dir.mkdir()
+        hc_marker = self.base / 'hc-invoked'
+        fd = os.open(fake_hc_dir / 'hc', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o700)
+        try:
+            os.write(fd, f'#!/bin/sh\necho "$@" > "{hc_marker}"\n'.encode('utf-8'))
+        finally:
+            os.close(fd)
+        extra_env = {'PATH': f'{fake_hc_dir}:{os.environ["PATH"]}'}
+        first = self.install('/bin/zsh', extra_env=extra_env)
+        for expected in ('이미 켜져 있는', 'ilson --version', 'claude --version',
+                         '코어 환경', 'hc server restart', '잠시 연결 끊김'):
+            self.assertIn(expected, first.stdout)
+        self.assertFalse(hc_marker.exists())
+        zshenv = self.home / '.zshenv'
+        self.assertTrue(zshenv.is_file())
+        first_bytes = zshenv.read_bytes()
+        second = self.install('/bin/zsh', on_path=True,
+                              extra_env={'PATH': f'{self.bin}:{fake_hc_dir}:{os.environ["PATH"]}'})
+        for expected in ('이미 켜져 있는', 'ilson --version', 'claude --version',
+                         '코어 환경', 'hc server restart', '잠시 연결 끊김'):
+            self.assertIn(expected, second.stdout)
+        self.assertFalse(hc_marker.exists())
+        self.assertEqual(zshenv.read_bytes(), first_bytes)
+        (self.bin / 'claude').symlink_to('/bin/echo')
+        minimal_env = {'HOME': str(self.home), 'ZDOTDIR': str(self.home), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}
+        probe = 'ilson && claude ok-claude'
+        proc = subprocess.run(['/bin/zsh', '-c', probe], cwd=self.home, env=minimal_env,
+                              text=True, capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('ilson full-mac ILSON-DIAG-1', proc.stdout)
+        self.assertIn('ok-claude', proc.stdout)
+
+    def test_zshenv_symlink_dir_and_custom_zdotdir_are_manual_not_fatal(self):
+        # 1. Symlinked .zshenv is never followed or modified.
+        target = self.base / 'dotfiles-zshenv'
+        target.write_text('# managed\n', encoding='utf-8')
+        (self.home / '.zshenv').symlink_to(target)
+        res = self.install('/bin/zsh')
+        self.assertTrue((self.home / '.zshenv').is_symlink())
+        self.assertEqual(target.read_text(encoding='utf-8'), '# managed\n')
+        self.assertIn('비대화형 zsh PATH 직접 추가 필요', res.stdout)
+        self.assertIn(str(self.home / '.zshenv'), res.stdout)
+
+        # 2. Directory named .zshenv is left empty and reported as manual.
+        (self.home / '.zshenv').unlink()
+        (self.home / '.zshenv').mkdir()
+        res = self.install('/bin/zsh')
+        self.assertEqual(list((self.home / '.zshenv').iterdir()), [])
+        self.assertIn('비대화형 zsh PATH 직접 추가 필요', res.stdout)
+        self.assertIn(str(self.home / '.zshenv'), res.stdout)
+
+        # 3. Custom ZDOTDIR does not modify ZDOTDIR/.zshenv or create HOME/.zshenv.
+        zdot_dir = self.base / 'custom-zdotdir'
+        zdot_dir.mkdir()
+        (zdot_dir / '.zshenv').write_text('# custom\n', encoding='utf-8')
+        (self.home / '.zshenv').rmdir()
+        res = self.install('/bin/zsh', extra_env={'ZDOTDIR': str(zdot_dir)})
+        self.assertEqual((zdot_dir / '.zshenv').read_text(encoding='utf-8'), '# custom\n')
+        self.assertFalse((self.home / '.zshenv').exists())
+        self.assertIn('비대화형 zsh PATH 직접 추가 필요', res.stdout)
+        self.assertIn(str(zdot_dir / '.zshenv'), res.stdout)
 
 
 if __name__ == '__main__':
