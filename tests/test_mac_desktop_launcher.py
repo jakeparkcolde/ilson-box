@@ -371,10 +371,13 @@ class MacDesktopLauncherTests(unittest.TestCase):
             + "setup\n",
             encoding="utf-8",
         )
+        summary_ok = h_ok / "summary-ok.tsv"
+        summary_ok.write_text("", encoding="utf-8")
         env_ok = dict(
             os.environ,
             HOME=str(h_ok),
             ILSON_HOME=str(box_ok),
+            ILSON_INSTALL_SUMMARY=str(summary_ok),
             ILSON_CHECK_TIMEOUT="1",
             PYTHONDONTWRITEBYTECODE="1",
         )
@@ -383,8 +386,10 @@ class MacDesktopLauncherTests(unittest.TestCase):
         self.assertEqual([unicodedata.normalize("NFC", p.name) for p in (h_ok / "Desktop").iterdir()], ["일손.app"])
         self.assertTrue((box_ok / "일손 열기.command").is_file())
         self.assertIn("바탕화면 '일손' 아이콘", r_ok.stdout)
+        self.assertIn("바탕화면의 '일손' 아이콘으로도", r_ok.stdout)
 
-        # 2. Icon creation failure (Desktop is a symlink) warns clearly and does NOT fail setup.
+        # 2. Icon creation failure (Desktop is a symlink) warns clearly, does NOT fail setup,
+        # and does NOT advise opening the desktop icon.
         h_fail = self.base / "setup-real-fail-icon"
         h_fail.mkdir(parents=True)
         real_desk = h_fail / "real-desk"
@@ -405,18 +410,82 @@ class MacDesktopLauncherTests(unittest.TestCase):
             + "setup\n",
             encoding="utf-8",
         )
+        summary_fail = h_fail / "summary-fail.tsv"
+        summary_fail.write_text("", encoding="utf-8")
         env_fail = dict(
             os.environ,
             HOME=str(h_fail),
             ILSON_HOME=str(box_fail),
+            ILSON_INSTALL_SUMMARY=str(summary_fail),
             ILSON_CHECK_TIMEOUT="1",
             PYTHONDONTWRITEBYTECODE="1",
         )
         r_fail = subprocess.run(["/bin/bash", str(harness_fail)], env=env_fail, capture_output=True, text=True, timeout=30)
         self.assertEqual(r_fail.returncode, 0, r_fail.stdout + r_fail.stderr)
         self.assertIn("바탕화면 '일손' 아이콘 생성 실패", r_fail.stdout)
+        self.assertNotIn("바탕화면의 '일손' 아이콘으로도", r_fail.stdout)
+        self.assertIn("ilson launcher", r_fail.stdout)
         self.assertEqual(list(real_desk.iterdir()), [])
         self.assertTrue((box_fail / "일손 열기.command").is_file())
+
+        # 3. Existing same-name file preserved (PRESERVED) warns clearly and does NOT advise opening it.
+        h_pres = self.base / "setup-real-preserved-icon"
+        (h_pres / "Desktop").mkdir(parents=True)
+        existing = h_pres / "Desktop" / "일손.app"
+        existing.write_text("user-personal-file", encoding="utf-8")
+        box_pres = h_pres / "ilson"
+        harness_pres = h_pres / "run-pres.sh"
+        harness_pres.write_text(
+            functions
+            + "\n"
+            + f'SELF="{ROOT / "ilson"}"; SELF_DIR="{ROOT}"; TEMPLATE="{ROOT / "template"}";\n'
+            + "diag_verify() { return 0; };\n"
+            + "setup_tools() { return 0; };\n"
+            + "setup_web_admin() { return 0; };\n"
+            + "setup_telegram() { return 0; };\n"
+            + "check_remote() { REMOTE_STATE=connected; return 0; };\n"
+            + "claude_logged_in() { return 1; };\n"
+            + "setup\n",
+            encoding="utf-8",
+        )
+        summary_pres = h_pres / "summary-pres.tsv"
+        summary_pres.write_text("", encoding="utf-8")
+        env_pres = dict(
+            os.environ,
+            HOME=str(h_pres),
+            ILSON_HOME=str(box_pres),
+            ILSON_INSTALL_SUMMARY=str(summary_pres),
+            ILSON_CHECK_TIMEOUT="1",
+            PYTHONDONTWRITEBYTECODE="1",
+        )
+        r_pres = subprocess.run(["/bin/bash", str(harness_pres)], env=env_pres, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r_pres.returncode, 0, r_pres.stdout + r_pres.stderr)
+        self.assertIn("바탕화면 '일손' 아이콘 보존", r_pres.stdout)
+        self.assertNotIn("바탕화면의 '일손' 아이콘으로도", r_pres.stdout)
+        self.assertIn("ilson launcher", r_pres.stdout)
+        self.assertEqual(existing.read_text(encoding="utf-8"), "user-personal-file")
+
+        # 4. install.sh end guidance uses ILSON_INSTALL_SUMMARY success record only.
+        install_sh = (ROOT / "install.sh").read_text(encoding="utf-8")
+        tail_idx = install_sh.index('if [ -z "$PASS_SANDBOX" ] && awk')
+        tail_snippet = install_sh[tail_idx:].split("\nawk -F", 1)[0]
+        for label, sfile, expect_desktop in [
+            ("ok", summary_ok, True),
+            ("fail", summary_fail, False),
+            ("preserved", summary_pres, False),
+        ]:
+            r_sh = subprocess.run(
+                ["/bin/sh", "-c", f'PASS_SANDBOX=""; ILSON_INSTALL_SUMMARY="$1"\n{tail_snippet}', "sh", str(sfile)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_sh.returncode, 0, f"{label}: {r_sh.stdout}{r_sh.stderr}")
+            if expect_desktop:
+                self.assertIn("바탕화면 시작: '일손' 아이콘 더블클릭", r_sh.stdout, label)
+            else:
+                self.assertNotIn("바탕화면 시작: '일손' 아이콘 더블클릭", r_sh.stdout, label)
+                self.assertIn("ilson launcher", r_sh.stdout, label)
 
     def test_first_run_menu_open_and_cancel_performs_zero_side_effects(self):
         home = self.base / "first-run"

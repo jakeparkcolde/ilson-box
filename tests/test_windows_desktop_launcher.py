@@ -812,6 +812,10 @@ Write-Output ('BIN_COUNT=' + $matches.Count)
         proc = run_pwsh(pwsh, runner, '-KitPath', kit, env=env)
         assert_install_result(self, proc, home, file_mode=False)
         self.assertIn('BIN_COUNT=1', proc.stdout, proc.stdout + proc.stderr)
+        # Main end must NOT emit unconditional desktop/start-menu click guidance; keep Obsidian/Herdr/terminal alternatives.
+        self.assertNotIn('바탕화면의 일손 아이콘(또는 시작 메뉴 일손 / 일손 설정)을 눌러 시작하세요', proc.stdout)
+        self.assertIn('다음: Obsidian과 Herdr에서 일손강의-1기 폴더를 열 수 있습니다.', proc.stdout)
+        self.assertIn('참고(터미널 사용 시):', proc.stdout)
 
 
 if __name__ == '__main__':

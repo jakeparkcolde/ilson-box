@@ -1401,7 +1401,7 @@ function Main {
     }
     Write-Output ('--- ' + (K '6rKw6rO8') + ' ---')
     foreach ($entry in $statuses.GetEnumerator()) { Write-Output ($entry.Key + ': ' + $entry.Value) }
-    Write-Output (K '64uk7J2MOiDrsJTtg5XtmZTrqbTsnZgg7J287IaQIOyVhOydtOy9mCjrmJDripQg7Iuc7J6RIOuplOuJtCDsnbzshpAgLyDsnbzshpAg7ISk7KCVKeydhCDriIzrn6wg7Iuc7J6R7ZWY7IS47JqULiBPYnNpZGlhbuqzvCBIZXJkcuyXkOyEnCDsnbzshpDqsJXsnZgtMeq4sCDtj7TrjZTrpbwg7Je0IOyImCDsnojsirXri4jri6Qu')
+    Write-Output (K '64uk7J2MOiBPYnNpZGlhbuqzvCBIZXJkcuyXkOyEnCDsnbzshpDqsJXsnZgtMeq4sCDtj7TrjZTrpbwg7Je0IOyImCDsnojsirXri4jri6Qu')
     Write-Output (K '7LC46rOgKO2EsOuvuOuEkCDsgqzsmqkg7IucKTog7IOIIFBvd2VyU2hlbGzsl5DshJwgY2xhdWRl66GcIOuhnOq3uOyduO2VmOqxsOuCmCwg7ZWZ7Iq1IOq4sOuKpeydtCDtlYTsmpTtlaAg65WM66eMIOyngeygkSBpbHNvbiBsaWNlbnNlIGFjdGl2YXRl7JmAIGlsc29uIGxlYXJuIGVuYWJsZeydhCDsi6TtlontlaAg7IiYIOyeiOyKteuLiOuLpC4=')
     Write-Output $kit
     Complete-IlsonDiagnostics 0 | Write-Output

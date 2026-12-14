@@ -700,8 +700,10 @@ else
 fi
 print_path_manual
 printf '  다음 할 일: ilson guide 로 필수 2단계(Claude 로그인·회사 소개 → ilson start) 확인 · 필요 시 ilson license activate\n'
-if [ -z "$PASS_SANDBOX" ]; then
+if [ -z "$PASS_SANDBOX" ] && awk -F '\t' '$1 == "설치됨" && ($2 == "바탕화면 \047일손\047 아이콘" || $2 == "바탕화면 \047일손\047 아이콘 갱신" || $2 == "바탕화면 \047일손\047 아이콘 유지") { found=1 } END { exit !found }' "$ILSON_INSTALL_SUMMARY"; then
     printf '  바탕화면 시작: '\''일손'\'' 아이콘 더블클릭(초기 설정·진단·업데이트·라이선스 안내 · 설정 재진입: Option 클릭 또는 ilson launcher)\n'
+elif [ -z "$PASS_SANDBOX" ]; then
+    printf '  런처 대안: 터미널에서 ilson launcher (바탕화면 아이콘 상태 확인: ilson launcher --status)\n'
 fi
 awk -F '\t' '$1 == "다음할일" {print "    · " $2}' "$ILSON_INSTALL_SUMMARY"
 exit "$SETUP_RC"
